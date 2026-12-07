@@ -7,6 +7,49 @@ use crate::forest::Forest;
 use crate::rules::machine;
 use crate::rules::{self, Tuning};
 
+/// Empirical sequential fall-through (`idx + 1`) vs. out-of-line skip counts over a
+/// row-major sample, split by constant vs. varying splits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FallthroughCounts {
+    /// Constant-feature split evaluations that stepped to `idx + 1`.
+    pub constant_heavy: u64,
+    /// Constant-feature split evaluations in all.
+    pub constant_total: u64,
+    /// Varying-feature split evaluations that stepped to `idx + 1`.
+    pub varying_heavy: u64,
+    /// Varying-feature split evaluations in all.
+    pub varying_total: u64,
+}
+
+impl FallthroughCounts {
+    /// Split evaluations that stepped to `idx + 1`.
+    #[inline]
+    #[must_use]
+    pub const fn heavy(&self) -> u64 {
+        self.constant_heavy + self.varying_heavy
+    }
+
+    /// Split evaluations in all.
+    #[inline]
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.constant_total + self.varying_total
+    }
+
+    /// Overall fall-through share (`heavy / total`), or `1.0` when `total == 0`.
+    #[inline]
+    #[must_use]
+    pub fn share(&self) -> f64 {
+        let total = self.total();
+        if total == 0 {
+            1.0
+        } else {
+            self.heavy() as f64 / total as f64
+        }
+    }
+}
+
 /// What the kernel chose for a model on this machine, the inputs of each choice, and
 /// the size of its layout: the per-cell model statistics of the benchmark harness.
 ///
@@ -164,5 +207,54 @@ impl Forest {
             prefix_saved_steps: model.prefix.saved,
             prefix_cost_steps: model.prefix.cost,
         }
+    }
+
+    /// Count how often each row in `rows` steps to the fall-through child (`idx + 1`)
+    /// vs. the out-of-line skip child across all trees, split by constant and varying
+    /// splits.
+    ///
+    /// # Panics
+    ///
+    /// If `rows.len()` is not a multiple of `n_features`.
+    #[must_use]
+    pub fn fallthrough_counts(&self, rows: &[f64]) -> FallthroughCounts {
+        let nf = self.model.config.n_features();
+        assert!(
+            rows.len().is_multiple_of(nf),
+            "input length {} is not a multiple of n_features {nf}",
+            rows.len()
+        );
+        match self.model.threshold_type {
+            ThresholdType::F64 => self.fallthrough_counts_at::<false>(rows, nf),
+            ThresholdType::F32 => self.fallthrough_counts_at::<true>(rows, nf),
+        }
+    }
+
+    fn fallthrough_counts_at<const F32: bool>(&self, rows: &[f64], nf: usize) -> FallthroughCounts {
+        let mut counts = FallthroughCounts::default();
+        let nodes = &self.model.nodes;
+        for tree in &self.model.trees {
+            let base = tree.node_start as usize;
+            for row in rows.chunks_exact(nf) {
+                let mut local = 0usize;
+                loop {
+                    let node = &nodes[base + local];
+                    if node.is_leaf() {
+                        break;
+                    }
+                    let next = self.model.step::<F32>(nodes, base + local, local, row);
+                    let heavy = u64::from(next == local + 1);
+                    if node.is_constant() {
+                        counts.constant_heavy += heavy;
+                        counts.constant_total += 1;
+                    } else {
+                        counts.varying_heavy += heavy;
+                        counts.varying_total += 1;
+                    }
+                    local = next;
+                }
+            }
+        }
+        counts
     }
 }

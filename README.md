@@ -320,6 +320,8 @@ uses to measure the kernel. Serving needs none of it.
   arena slots; `fields()` lists them) and adds its phase times to `take_phases()`
   (`Phases`: bins, precompute, prefix, walk, resolve, leaf pass and finish).
 - `predict_group_stages` keeps each row's `tree_sum`, `raw_margin` and `output`.
+- `forest.fallthrough_counts(&rows)` counts sequential `idx + 1` fall-through steps
+  against out-of-line skips across constant and varying splits.
 - `forest.layout_stats()` gives what the kernel's rules chose for the model on this
   machine and their inputs, and the size of its layout: the lanes per walk and the
   registers they were counted from, the cache sizes and their source, the chunk

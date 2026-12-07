@@ -103,7 +103,7 @@ then loads the file rather than decoding the model and building its layout. The
 
 ```text
 cargo run --release --manifest-path experiments/layout-file/Cargo.toml \
-    --example convert -- MODEL CONFIG LAYOUT.twl
+    --example convert -- MODEL CONFIG LAYOUT.twl [--calibration ROWS.f64]
 ```
 
 It loads the model with its grouping configuration, saves the forest's layout to a

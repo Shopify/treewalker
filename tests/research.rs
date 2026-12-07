@@ -9,9 +9,10 @@ use common::bits::{bits, same};
 use common::fixtures::{bytes, values};
 use simd_json::{OwnedValue as Value, prelude::*};
 use treewalker_gbdt::research::{
-    Ablation, COUNTERS_VERSION, LoadAblation, Phases, Stages, WorkCounters, sigmoid,
+    Ablation, COUNTERS_VERSION, FallthroughCounts, LoadAblation, Phases, Stages, WorkCounters,
+    sigmoid,
 };
-use treewalker_gbdt::{Forest, LoadOptions, ModelFormat, WalkerConfig};
+use treewalker_gbdt::{Calibration, Forest, LoadOptions, ModelFormat, WalkerConfig};
 
 fn config() -> WalkerConfig {
     WalkerConfig::builder(2)
@@ -564,4 +565,40 @@ fn group_ranges_count_constants_and_prefix_starts_once() {
     assert_eq!(c_tail.prefix_steps, 0);
 
     same(&got, &want, "non-zero single row then prefix and suffix");
+}
+
+#[test]
+fn fallthrough_counts_measure_calibrated_locality() {
+    let json = br#"{"threshold_type":"float64","leaf_output_type":"float64","num_feature":2,"task_type":"kRegressor","average_tree_output":false,"num_target":1,"num_class":[1],"leaf_vector_shape":[1,1],"target_id":[0],"class_id":[0],"postprocessor":"identity","sigmoid_alpha":1.0,"ratio_c":1.0,"base_scores":[0.0],"attributes":"{}","trees":[{"num_nodes":5,"has_categorical_split":false,"nodes":[{"node_id":0,"split_feature_id":1,"default_left":true,"node_type":"numerical_test_node","comparison_op":"<=","threshold":0.0,"left_child":1,"right_child":2,"data_count":900},{"node_id":1,"leaf_value":1.0,"data_count":800},{"node_id":2,"split_feature_id":0,"default_left":true,"node_type":"numerical_test_node","comparison_op":"<=","threshold":0.0,"left_child":3,"right_child":4,"data_count":100},{"node_id":3,"leaf_value":2.0,"data_count":90},{"node_id":4,"leaf_value":3.0,"data_count":10}]}]}"#;
+    let opts = LoadOptions::default();
+    let uncal = Forest::from_bytes(json, ModelFormat::TreeliteJson, config(), &opts).unwrap();
+    assert_eq!(uncal.fallthrough_counts(&[]), FallthroughCounts::default());
+    assert_eq!(uncal.fallthrough_counts(&[]).share(), 1.0);
+
+    // Serving rows take the training-light side of both the constant split (f1 = 5 > 0)
+    // and the varying split (f0 = 5 > 0).
+    let live = [[5.0, 5.0]; 8];
+    let before = uncal.fallthrough_counts(live.as_flattened());
+    assert_eq!(before.constant_heavy, 0);
+    assert_eq!(before.constant_total, 8);
+    assert_eq!(before.varying_heavy, 0);
+    assert_eq!(before.varying_total, 8);
+    assert_eq!(before.share(), 0.0);
+
+    let cal = Forest::from_bytes_calibrated(
+        json,
+        ModelFormat::TreeliteJson,
+        config(),
+        Calibration::new(live.as_flattened()),
+        &opts,
+    )
+    .unwrap();
+    let after = cal.fallthrough_counts(live.as_flattened());
+    assert_eq!(after.constant_heavy, 8);
+    assert_eq!(after.constant_total, 8);
+    assert_eq!(after.varying_heavy, 8);
+    assert_eq!(after.varying_total, 8);
+    assert_eq!(after.heavy(), 16);
+    assert_eq!(after.total(), 16);
+    assert_eq!(after.share(), 1.0);
 }

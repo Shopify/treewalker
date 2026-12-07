@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo run --release --manifest-path experiments/layout-file/Cargo.toml \
-//!     --example convert -- MODEL CONFIG LAYOUT.twl
+//!     --example convert -- MODEL CONFIG LAYOUT.twl [--calibration ROWS.f64]
 //! ```
 //!
 //! loads `MODEL`, its format by its extension, with the grouping configuration
@@ -15,23 +15,50 @@
 //! caps are raised to 1 GiB, as a large model needs.
 
 use std::error::Error;
-use treewalker_gbdt::{Forest, LoadOptions};
+use treewalker_gbdt::{Calibration, Forest, LoadOptions};
 
 /// Rows to compare on, in each grouping.
 const ROWS: usize = 4096;
 
+fn read_calibration(path: &str) -> Result<Vec<f64>, Box<dyn Error>> {
+    let bytes = std::fs::read(path)?;
+    if !bytes.len().is_multiple_of(size_of::<f64>()) {
+        return Err(format!(
+            "calibration file {path}: byte length {} is not a multiple of 8",
+            bytes.len()
+        )
+        .into());
+    }
+    Ok(bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| f64::from_le_bytes(*chunk))
+        .collect())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [model, config, layout] = args.as_slice() else {
-        eprintln!("usage: convert MODEL CONFIG LAYOUT.twl");
-        std::process::exit(2);
+    let (model, config, layout, cal_path) = match args.as_slice() {
+        [model, config, layout] => (model, config, layout, None),
+        [model, config, layout, flag, cal] if flag == "--calibration" => {
+            (model, config, layout, Some(cal.as_str()))
+        }
+        _ => {
+            eprintln!("usage: convert MODEL CONFIG LAYOUT.twl [--calibration ROWS.f64]");
+            std::process::exit(2);
+        }
     };
     let options = LoadOptions {
         max_json_bytes: 1 << 30,
         max_binary_array_bytes: 1 << 30,
         ..LoadOptions::default()
     };
-    let forest = Forest::load_with(model, config, &options)?;
+    let cal_rows = cal_path.map(read_calibration).transpose()?;
+    let forest = match &cal_rows {
+        Some(rows) => Forest::load_calibrated(model, config, Calibration::new(rows), &options)?,
+        None => Forest::load_with(model, config, &options)?,
+    };
     // Beside the destination, so that the rename stays within one file system.
     let new = format!("{layout}.new");
     forest.save_layout(&new)?;
@@ -53,6 +80,24 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::fs::remove_file(&new)?;
             return Err(format!(
                 "{new} predicts {} where {model} predicts {}, at row {row} in groups of {width}",
+                actual[row], expected[row]
+            )
+            .into());
+        }
+    }
+    if let Some(cal) = &cal_rows
+        && !cal.is_empty()
+    {
+        let n = cal.len() / forest.config().n_features();
+        let (mut expected, mut actual) = (vec![0.0; n], vec![0.0; n]);
+        forest.predictor().predict_fixed(cal, 1, &mut expected);
+        saved.predictor().predict_fixed(cal, 1, &mut actual);
+        if let Some(row) =
+            (0..expected.len()).find(|&i| expected[i].to_bits() != actual[i].to_bits())
+        {
+            std::fs::remove_file(&new)?;
+            return Err(format!(
+                "{new} predicts {} where {model} predicts {}, at calibration row {row}",
                 actual[row], expected[row]
             )
             .into());
