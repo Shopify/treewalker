@@ -90,10 +90,93 @@ impl Default for LoadOptions {
     }
 }
 
+/// Representative row-major serving inputs used at load time to order each split's
+/// children by empirical traversal frequency instead of training weights alone.
+///
+/// Pass to [`Forest::load_calibrated`](crate::Forest::load_calibrated),
+/// [`Forest::from_bytes_calibrated`](crate::Forest::from_bytes_calibrated) or
+/// [`Forest::from_reader_calibrated`](crate::Forest::from_reader_calibrated). At every
+/// split reached by at least one calibration row, the children's weights combine the
+/// empirical visit counts with a pseudo-count of [`Self::prior_weight`] split according
+/// to the model's local training share; splits reached by zero calibration rows keep
+/// their training weights unchanged. Predictions are bit-for-bit identical to
+/// uncalibrated loading.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Calibration<'a> {
+    pub(crate) rows: &'a [f64],
+    pub(crate) prior_weight: f64,
+}
+
+impl std::fmt::Debug for Calibration<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Calibration")
+            .field("values", &self.rows.len())
+            .field("prior_weight", &self.prior_weight)
+            .finish()
+    }
+}
+
+impl<'a> Calibration<'a> {
+    /// Default pseudo-count weight on each split's local training share (`0.5`).
+    pub const DEFAULT_PRIOR_WEIGHT: f64 = 0.5;
+
+    /// Wrap row-major calibration inputs (`n_rows * n_features` values) with
+    /// [`Self::DEFAULT_PRIOR_WEIGHT`].
+    ///
+    /// Empty `rows` is valid and leaves every split at its training weights; a length
+    /// that is not a multiple of `n_features` returns [`LoadError::MalformedConfig`]
+    /// when loaded.
+    #[inline]
+    #[must_use]
+    pub const fn new(rows: &'a [f64]) -> Self {
+        Self {
+            rows,
+            prior_weight: Self::DEFAULT_PRIOR_WEIGHT,
+        }
+    }
+
+    /// Override the non-negative finite pseudo-count weight on each split's local
+    /// training share.
+    pub fn with_prior_weight(mut self, prior_weight: f64) -> Result<Self, LoadError> {
+        if !prior_weight.is_finite() || prior_weight < 0.0 {
+            return Err(LoadError::MalformedConfig(format!(
+                "calibration prior_weight must be finite and non-negative, got {prior_weight}"
+            )));
+        }
+        self.prior_weight = prior_weight;
+        Ok(self)
+    }
+
+    /// The borrowed row-major calibration slice.
+    #[inline]
+    #[must_use]
+    pub const fn rows(&self) -> &'a [f64] {
+        self.rows
+    }
+
+    /// The pseudo-count weight on each split's local training share.
+    #[inline]
+    #[must_use]
+    pub const fn prior_weight(&self) -> f64 {
+        self.prior_weight
+    }
+
+    pub(crate) fn validate(self, config: &WalkerConfig) -> Result<Self, LoadError> {
+        let nf = config.n_features();
+        if !self.rows.len().is_multiple_of(nf) {
+            return Err(LoadError::MalformedConfig(format!(
+                "calibration input length {} is not a multiple of n_features {nf}",
+                self.rows.len()
+            )));
+        }
+        Ok(self)
+    }
+}
+
 /// The layout choices a load makes, all on in production; the research module's
 /// `LoadAblation` turns each off to measure it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Choices {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Choices<'a> {
     /// Sort trees by their heavy paths.
     pub(crate) tree_ordering: bool,
     /// Pool identical category lists once.
@@ -104,9 +187,11 @@ pub(crate) struct Choices {
     pub(crate) predicate_dedup: bool,
     /// Whether to pack the categorical rank fields, instead of the packing rule.
     pub(crate) pack: Option<bool>,
+    /// Optional serving sample used to calibrate heavy-child ordering.
+    pub(crate) calibration: Option<Calibration<'a>>,
 }
 
-impl Default for Choices {
+impl Default for Choices<'_> {
     fn default() -> Self {
         Self {
             tree_ordering: true,
@@ -114,6 +199,7 @@ impl Default for Choices {
             prefix: crate::rules::Prefix::Rule,
             predicate_dedup: true,
             pack: None,
+            calibration: None,
         }
     }
 }

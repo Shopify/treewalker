@@ -207,7 +207,7 @@ impl VaryingPredicate {
 
     /// The predicate on `feature` with a parsed node's `flags` and `value`.
     #[inline]
-    const fn new(feature: u32, flags: u8, value: f64) -> Self {
+    pub(crate) const fn new(feature: u32, flags: u8, value: f64) -> Self {
         let default_left = flags & FLAG_DEFAULT_LEFT != 0;
         if flags & FLAG_CATEGORICAL == 0 {
             Self::Num {

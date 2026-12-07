@@ -20,7 +20,7 @@ use common::model::{self, Feature, Model, Precision, Settings};
 use common::rng::{Rng, mix};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use treewalker_gbdt::research::{Ablation, LoadAblation};
-use treewalker_gbdt::{Forest, LoadOptions, ModelFormat};
+use treewalker_gbdt::{Calibration, Forest, LoadOptions, ModelFormat};
 
 const DEFAULT_SEED: u64 = 0x7EE5_A1C3_2026_1008;
 
@@ -278,6 +278,30 @@ fn check(profile: &Profile, case: usize, seed: u64, coverage: &mut Coverage) {
     );
     // Every categorical feature's rank fields packed: the walks that shift, on a
     // group at a time and on the batch.
+    // Profile-guided child ordering on a sample of the generated rows preserves
+    // every row's exact prediction.
+    if rng.chance(0.5) {
+        let sample_rows = n_rows.min(16);
+        let cal_forest = Forest::from_bytes_calibrated(
+            &bytes,
+            format,
+            config.clone(),
+            Calibration::new(&data[..sample_rows * model.n_features]),
+            &LoadOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("load calibrated: {e}; {}", describe(&model)));
+        let mut cal_out = vec![f64::NAN; n_rows];
+        cal_forest
+            .predictor()
+            .predict_groups(&data, &offsets, &mut cal_out);
+        same(
+            &cal_out,
+            &full,
+            "calibrated forest against the full walk",
+            &data,
+            &model,
+        );
+    }
     let packing = LoadAblation {
         pack: Some(true),
         ..ablation

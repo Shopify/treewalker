@@ -12,7 +12,10 @@ the source model. No parsed research nodes or category lists are stored.
 `Forest::save_layout(path)` includes the grouping configuration. Use `.twl` for
 layout files. Writes are buffered and flushed, not fsynced or atomically published.
 Write a new file and rename it into place; do not overwrite files used by mapped
-readers.
+readers. A forest loaded with `Calibration` (`Forest::load_calibrated`,
+`from_bytes_calibrated` or `from_reader_calibrated`) saves its calibrated node
+order, prefix groups and categorical chains directly into the layout file, with
+no change to the format or to `load_layout` / `map_layout`.
 
 `Forest::load_layout(path)` streams into owned vectors and validates before
 returning. I/O failures use `LoadError::Io`. A file of another schema version or

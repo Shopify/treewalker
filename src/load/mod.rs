@@ -54,7 +54,7 @@ impl Forest {
         parsed: parse::ParsedModel,
         config: WalkerConfig,
         options: &LoadOptions,
-        choices: &Choices,
+        choices: &Choices<'_>,
     ) -> Result<Self, LoadError> {
         let parse::ParsedModel {
             mut decoded,

@@ -55,6 +55,10 @@ fn load(bytes: &[u8]) -> Result<Forest, LoadError> {
 
 `Forest::from_reader` accepts any `std::io::Read` with the same remaining
 arguments, and `Forest::load_with` takes `LoadOptions` with the two paths.
+`Forest::load_calibrated`, `from_bytes_calibrated` and `from_reader_calibrated`
+additionally take `Calibration::new(&rows)`, a row-major sample of serving
+inputs used to order each split's fall-through child by empirical visit counts
+blended with the training-weight prior, without changing predictions.
 Path-based loading recognizes exactly `.bin`, `.json` and `.txt`; other extensions
 return an error pointing to explicit format selection.
 

@@ -1,7 +1,7 @@
 //! Layout files are tested only with public repository fixtures.
 
 use std::path::PathBuf;
-use treewalker_gbdt::{Forest, LoadError, LoadOptions, ModelFormat, WalkerConfig};
+use treewalker_gbdt::{Calibration, Forest, LoadError, LoadOptions, ModelFormat, WalkerConfig};
 #[path = "../../../tests/common/json.rs"]
 mod json;
 
@@ -82,6 +82,24 @@ fn native_lightgbm_text_round_trips_layout_file() {
         mapped.predictor().predict_group(&rows, &mut actual);
         assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
     }
+
+    let calibrated = Forest::from_bytes_calibrated(
+        include_bytes!("../../../tests/fixtures/import/lightgbm/category_words.txt"),
+        ModelFormat::LightGbmText,
+        WalkerConfig::builder(2)
+            .max_group_width(4)
+            .all_varying()
+            .build()
+            .unwrap(),
+        Calibration::new(&rows),
+        &LoadOptions::default(),
+    )
+    .unwrap();
+    let cal_file = File::new();
+    calibrated.save_layout(&cal_file.0).unwrap();
+    let cal_loaded = Forest::load_layout(&cal_file.0).unwrap();
+    cal_loaded.predictor().predict_group(&rows, &mut actual);
+    assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
 }
 
 #[test]

@@ -183,7 +183,7 @@ pub struct LoadAblation {
 
 impl LoadAblation {
     /// The load's choices for this ablation.
-    const fn choices(&self) -> Choices {
+    const fn choices(&self) -> Choices<'static> {
         Choices {
             tree_ordering: !self.disable_tree_ordering,
             bitset_intern: !self.disable_bitset_intern,
@@ -193,6 +193,7 @@ impl LoadAblation {
             },
             predicate_dedup: !self.disable_predicate_dedup,
             pack: self.pack,
+            calibration: None,
         }
     }
 }

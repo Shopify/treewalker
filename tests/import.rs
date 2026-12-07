@@ -3,12 +3,13 @@
 
 mod common;
 
+use common::bits::bits;
 use common::fixtures::{self, bytes, values};
 use serde::Deserialize;
 use simd_json::{OwnedValue as Value, prelude::*};
 use std::io::Cursor;
 use treewalker_gbdt::research::Ablation;
-use treewalker_gbdt::{Forest, LoadError, LoadOptions, ModelFormat, WalkerConfig};
+use treewalker_gbdt::{Calibration, Forest, LoadError, LoadOptions, ModelFormat, WalkerConfig};
 
 fn config(width: usize) -> WalkerConfig {
     WalkerConfig::builder(2)
@@ -1135,4 +1136,152 @@ fn lightgbm_rejects_unsupported_malformed_and_capped_inputs() {
         parse(&four, &options(2 * entries - 1)),
         Err(LoadError::Limit(m)) if m.contains("categories")
     ));
+}
+
+#[test]
+fn calibrated_loads_preserve_predictions_and_flip_drifted_splits() {
+    let opts = LoadOptions::default();
+    let cal_empty = Calibration::new(&[]);
+    assert_eq!(cal_empty.prior_weight(), Calibration::DEFAULT_PRIOR_WEIGHT);
+    assert!(format!("{cal_empty:?}").contains("Calibration"));
+
+    for bad in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            Calibration::new(&[]).with_prior_weight(bad),
+            Err(LoadError::MalformedConfig(_))
+        ));
+    }
+    assert_eq!(
+        Calibration::new(&[])
+            .with_prior_weight(0.0)
+            .unwrap()
+            .prior_weight(),
+        0.0
+    );
+
+    // Non-multiple row lengths fail before reading the model, across all three loaders.
+    let bad_cal = Calibration::new(&[1.0, 2.0, 3.0]);
+    assert!(matches!(
+        Forest::load_calibrated(
+            fixtures::path("sigmoid_f64.bin"),
+            fixtures::path("walker_config.json"),
+            bad_cal,
+            &opts,
+        ),
+        Err(LoadError::MalformedConfig(m)) if m.contains("calibration input length 3")
+    ));
+    assert!(matches!(
+        Forest::from_bytes_calibrated(
+            &bytes("sigmoid_f64.bin"),
+            ModelFormat::TreeliteBinaryV4,
+            config(128),
+            bad_cal,
+            &opts,
+        ),
+        Err(LoadError::MalformedConfig(_))
+    ));
+    assert!(matches!(
+        Forest::from_reader_calibrated(
+            Cursor::new(bytes("sigmoid_f64.bin")),
+            ModelFormat::TreeliteBinaryV4,
+            config(128),
+            bad_cal,
+            &opts,
+        ),
+        Err(LoadError::MalformedConfig(_))
+    ));
+
+    // Across binary (F64, F32, categorical), JSON and native LightGBM text, empty
+    // calibration leaves nodes unchanged and non-empty calibration preserves every
+    // prediction bit for bit.
+    let data = values("data.bin");
+    let n = data.len() / 2;
+    let sample = Calibration::new(&data[..64 * 2]);
+    for (name, format) in [
+        ("sigmoid_f64.bin", ModelFormat::TreeliteBinaryV4),
+        ("sigmoid_f32.bin", ModelFormat::TreeliteBinaryV4),
+        ("categories_left.bin", ModelFormat::TreeliteBinaryV4),
+        ("categories_right.bin", ModelFormat::TreeliteBinaryV4),
+        ("sigmoid_f64.json", ModelFormat::TreeliteJson),
+        ("lightgbm/binary.txt", ModelFormat::LightGbmText),
+        (
+            "lightgbm/categorical_trained.txt",
+            ModelFormat::LightGbmText,
+        ),
+        ("lightgbm/category_words.txt", ModelFormat::LightGbmText),
+        ("lightgbm/single_leaf.txt", ModelFormat::LightGbmText),
+    ] {
+        let raw = bytes(name);
+        let base = Forest::from_bytes(&raw, format, config(128), &opts).unwrap();
+        let empty =
+            Forest::from_bytes_calibrated(&raw, format, config(128), cal_empty, &opts).unwrap();
+        for (a, b) in base.nodes().iter().zip(empty.nodes()) {
+            assert_eq!(a.flags, b.flags, "{name} empty flags");
+            assert_eq!(a.heavy, b.heavy, "{name} empty heavy");
+            assert_eq!(a.skip, b.skip, "{name} empty skip");
+        }
+        let cal_mem =
+            Forest::from_bytes_calibrated(&raw, format, config(128), sample, &opts).unwrap();
+        let cal_rdr =
+            Forest::from_reader_calibrated(Cursor::new(&raw), format, config(128), sample, &opts)
+                .unwrap();
+        let (mut want, mut got_mem, mut got_rdr) =
+            (vec![0.0; n], vec![f64::NAN; n], vec![f64::NAN; n]);
+        predict_blocks(&base, &data, 32, &mut want);
+        predict_blocks(&cal_mem, &data, 32, &mut got_mem);
+        predict_blocks(&cal_rdr, &data, 32, &mut got_rdr);
+        assert_eq!(bits(&got_mem), bits(&want), "{name} from_bytes_calibrated");
+        assert_eq!(bits(&got_rdr), bits(&want), "{name} from_reader_calibrated");
+    }
+    let file_cal = Forest::load_calibrated(
+        fixtures::path("sigmoid_f64.bin"),
+        fixtures::path("walker_config.json"),
+        sample,
+        &opts,
+    )
+    .unwrap();
+    let file_base = Forest::load_with(
+        fixtures::path("sigmoid_f64.bin"),
+        fixtures::path("walker_config.json"),
+        &opts,
+    )
+    .unwrap();
+    let (mut want, mut got) = (vec![0.0; n], vec![f64::NAN; n]);
+    predict_blocks(&file_base, &data, 32, &mut want);
+    predict_blocks(&file_cal, &data, 32, &mut got);
+    assert_eq!(bits(&got), bits(&want), "load_calibrated");
+
+    // Drift test: training weights send 90% left at the root (f0 <= 100), right at the
+    // left child (10 vs 890) and left at the right child (90 vs 10). Calibration rows
+    // all have f0 = 200 and f1 = 5: the root and the visited right child both flip to
+    // right-heavy, while the unvisited left child keeps its training right-heavy order.
+    let json = br#"{"threshold_type":"float64","leaf_output_type":"float64","num_feature":2,"task_type":"kRegressor","average_tree_output":false,"num_target":1,"num_class":[1],"leaf_vector_shape":[1,1],"target_id":[0],"class_id":[0],"postprocessor":"identity","sigmoid_alpha":1.0,"ratio_c":1.0,"base_scores":[0.0],"attributes":"{}","trees":[{"num_nodes":7,"has_categorical_split":false,"nodes":[{"node_id":0,"split_feature_id":0,"default_left":true,"node_type":"numerical_test_node","comparison_op":"<=","threshold":100.0,"left_child":1,"right_child":2,"data_count":1000},{"node_id":1,"split_feature_id":1,"default_left":true,"node_type":"numerical_test_node","comparison_op":"<=","threshold":0.0,"left_child":3,"right_child":4,"data_count":900},{"node_id":2,"split_feature_id":1,"default_left":true,"node_type":"numerical_test_node","comparison_op":"<=","threshold":0.0,"left_child":5,"right_child":6,"data_count":100},{"node_id":3,"leaf_value":1.0,"data_count":10},{"node_id":4,"leaf_value":2.0,"data_count":890},{"node_id":5,"leaf_value":3.0,"data_count":90},{"node_id":6,"leaf_value":4.0,"data_count":10}]}]}"#;
+    let uncal = Forest::from_bytes(json, ModelFormat::TreeliteJson, config(8), &opts).unwrap();
+    assert!(uncal.nodes()[0].heavy_is_left());
+    assert!(!uncal.nodes()[1].heavy_is_left());
+    assert!(uncal.nodes()[uncal.nodes()[0].skip as usize].heavy_is_left());
+
+    let live_rows = [[200.0, 5.0]; 16];
+    let cal = Forest::from_bytes_calibrated(
+        json,
+        ModelFormat::TreeliteJson,
+        config(8),
+        Calibration::new(live_rows.as_flattened()),
+        &opts,
+    )
+    .unwrap();
+    // Root and its fall-through child (the visited right subtree) both flipped to right-heavy.
+    assert!(!cal.nodes()[0].heavy_is_left());
+    assert!(!cal.nodes()[1].heavy_is_left());
+    // Unvisited left subtree at root.skip preserved its training right-heavy choice (10 vs 890).
+    let unvisited = cal.nodes()[0].skip as usize;
+    assert!(!cal.nodes()[unvisited].heavy_is_left());
+    assert_eq!(cal.nodes()[unvisited].heavy, uncal.nodes()[1].heavy);
+
+    let probe = [50.0, -1.0, 50.0, 5.0, 200.0, -1.0, 200.0, 5.0];
+    let (mut u_out, mut c_out) = ([0.0; 4], [0.0; 4]);
+    uncal.predictor().predict_fixed(&probe, 1, &mut u_out);
+    cal.predictor().predict_fixed(&probe, 1, &mut c_out);
+    assert_eq!(u_out, [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(bits(&c_out), bits(&u_out));
 }

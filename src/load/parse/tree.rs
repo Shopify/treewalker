@@ -10,10 +10,11 @@ use std::hint::select_unpredictable;
 
 use super::decoded::{Decoded, Packed};
 use crate::LoadError;
-use crate::config::WalkerConfig;
+use crate::config::{Calibration, WalkerConfig};
 use crate::load::layout::MAX_NODES;
 use crate::model::{
     FLAG_CATEGORICAL, FLAG_DEFAULT_LEFT, FLAG_INLINE_CAT, FLAG_VARYING, NONE, ThresholdType,
+    VaryingPredicate,
 };
 
 // ---------------------------------------------------------------------------
@@ -58,6 +59,7 @@ pub struct ParseContext<'a> {
     pub list_intern: Option<&'a mut ListIntern>,
     pub config: &'a WalkerConfig,
     pub threshold_type: ThresholdType,
+    pub calibration: Option<Calibration<'a>>,
     /// A split's categories, sorted and distinct.
     pub list: Vec<u32>,
 }
@@ -81,6 +83,7 @@ pub struct OrderScratch {
     stack: Vec<usize>,
     validation_seen: Vec<bool>,
     validation_stack: Vec<usize>,
+    hits: Vec<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -166,12 +169,21 @@ pub fn order_tree(
     ctx: &mut ParseContext<'_>,
     scratch: &mut OrderScratch,
 ) -> Result<(), LoadError> {
-    if !(root_idx == 0 && forward_positions(temp, scratch)) {
+    let prior = if let Some(cal) = ctx.calibration.filter(|c| !c.rows().is_empty()) {
         validate_tree(temp, root_idx, scratch)?;
-        search_positions(temp, root_idx, scratch);
-    }
+        check_node_total(ctx.decoded.node_count(), temp.len())?;
+        calibrate_hits(temp, root_idx, cal, ctx, scratch)?;
+        search_positions(temp, root_idx, Some(cal.prior_weight()), scratch);
+        Some(cal.prior_weight())
+    } else {
+        if !(root_idx == 0 && forward_positions(temp, scratch)) {
+            validate_tree(temp, root_idx, scratch)?;
+            search_positions(temp, root_idx, None, scratch);
+        }
+        check_node_total(ctx.decoded.node_count(), temp.len())?;
+        None
+    };
     let decoded = &mut *ctx.decoded;
-    check_node_total(decoded.node_count(), temp.len())?;
     let (splits, extent) = decoded.parts();
     // Packed here by position, where the scattered writes stay in cache, then
     // appended in order.
@@ -189,12 +201,15 @@ pub fn order_tree(
     for &i in &scratch.splits {
         let tn = &temp[i as usize];
         let hil = scratch.heavy_left[i as usize];
-        let (heavy, light) = if hil {
-            (tn.left, tn.right)
-        } else {
-            (tn.right, tn.left)
-        };
-        let share = heavy_share(temp[heavy as usize].weight, temp[light as usize].weight);
+        let (wl, wr) = child_weights(
+            temp,
+            &scratch.hits,
+            prior,
+            tn.left as usize,
+            tn.right as usize,
+        );
+        let (wh, wlt) = if hil { (wl, wr) } else { (wr, wl) };
+        let share = heavy_share(wh, wlt);
         let id = splits.intern(tn.value, tn.feature, tn.flags);
         if tn.flags & FLAG_CATEGORICAL != 0 {
             splits.heavy_side(id, hil);
@@ -208,6 +223,116 @@ pub fn order_tree(
         scratch.leaves.len() as u32,
         varying,
     )
+}
+
+/// Route `cal`'s rows through a topology-validated tree and accumulate subtree visit
+/// counts in `scratch.hits`.
+fn calibrate_hits(
+    temp: &[TempNode],
+    root_idx: usize,
+    cal: Calibration<'_>,
+    ctx: &ParseContext<'_>,
+    scratch: &mut OrderScratch,
+) -> Result<(), LoadError> {
+    scratch.hits.clear();
+    LoadError::reserve(scratch.hits.try_reserve(temp.len()))?;
+    scratch.hits.resize(temp.len(), 0);
+    let nf = ctx.config.n_features();
+    let categories = &ctx.decoded.categories;
+    match ctx.threshold_type {
+        ThresholdType::F64 => {
+            count_leaf_hits::<false>(
+                temp,
+                root_idx,
+                nf,
+                cal.rows(),
+                categories,
+                &mut scratch.hits,
+            );
+        }
+        ThresholdType::F32 => {
+            count_leaf_hits::<true>(
+                temp,
+                root_idx,
+                nf,
+                cal.rows(),
+                categories,
+                &mut scratch.hits,
+            );
+        }
+    }
+    for &i in scratch.visit_order.iter().rev() {
+        let tn = &temp[i];
+        if tn.left != NONE {
+            scratch.hits[i] = scratch.hits[tn.left as usize] + scratch.hits[tn.right as usize];
+        }
+    }
+    Ok(())
+}
+
+fn count_leaf_hits<const F32: bool>(
+    temp: &[TempNode],
+    root_idx: usize,
+    nf: usize,
+    rows: &[f64],
+    categories: &[u32],
+    hits: &mut [u64],
+) {
+    for row in rows.chunks_exact(nf) {
+        let mut idx = root_idx;
+        loop {
+            let tn = &temp[idx];
+            if tn.left == NONE {
+                hits[idx] += 1;
+                break;
+            }
+            let val = row[tn.feature as usize];
+            let left = VaryingPredicate::new(tn.feature, tn.flags, tn.value)
+                .goes_left::<F32>(val, categories);
+            idx = select_unpredictable(left, tn.left, tn.right) as usize;
+        }
+    }
+}
+
+/// Left and right child weights: training weights when uncalibrated or when zero
+/// calibration rows reached the split, else empirical visit counts plus `prior`
+/// distributed by the split's local training share.
+#[inline]
+fn child_weights(
+    temp: &[TempNode],
+    hits: &[u64],
+    prior: Option<f64>,
+    l: usize,
+    r: usize,
+) -> (f64, f64) {
+    let (tl, tr) = (temp[l].weight, temp[r].weight);
+    let Some(alpha) = prior else {
+        return (tl, tr);
+    };
+    let (hl, hr) = (hits[l], hits[r]);
+    if hl == 0 && hr == 0 {
+        return (tl, tr);
+    }
+    let (pl, pr) = train_shares(tl, tr);
+    (alpha.mul_add(pl, hl as f64), alpha.mul_add(pr, hr as f64))
+}
+
+#[inline]
+fn train_shares(mut left: f64, mut right: f64) -> (f64, f64) {
+    let mut total = left + right;
+    if total.is_infinite() {
+        left *= 0.5;
+        right *= 0.5;
+        total = left + right;
+    }
+    if total > 0.0 {
+        (
+            (left / total).clamp(0.0, 1.0),
+            (right / total).clamp(0.0, 1.0),
+        )
+    } else {
+        (0.5, 0.5)
+    }
 }
 
 /// Positions when every child's index exceeds its parent's and the root is node 0,
@@ -299,7 +424,7 @@ fn forward_positions(temp: &[TempNode], s: &mut OrderScratch) -> bool {
 
 /// Positions by a depth-first search from `root_idx`, heavy child first, for trees
 /// [`validate_tree`] accepted.
-fn search_positions(temp: &[TempNode], root_idx: usize, s: &mut OrderScratch) {
+fn search_positions(temp: &[TempNode], root_idx: usize, prior: Option<f64>, s: &mut OrderScratch) {
     let total = temp.len();
     s.visit_order.clear();
     s.heavy_left.clear();
@@ -316,7 +441,8 @@ fn search_positions(temp: &[TempNode], root_idx: usize, s: &mut OrderScratch) {
             continue;
         }
         let (l, r) = (tn.left as usize, tn.right as usize);
-        if temp[l].weight >= temp[r].weight {
+        let (wl, wr) = child_weights(temp, &s.hits, prior, l, r);
+        if wl >= wr {
             s.heavy_left[old_idx] = true;
             s.stack.push(r);
             s.stack.push(l);
@@ -382,6 +508,8 @@ fn validate_tree(
     let visited = &mut scratch.validation_seen;
     visited.clear();
     visited.resize(nodes.len(), false);
+    let order = &mut scratch.visit_order;
+    order.clear();
     let stack = &mut scratch.validation_stack;
     stack.clear();
     stack.push(root);
@@ -398,6 +526,7 @@ fn validate_tree(
             )));
         }
         visited[i] = true;
+        order.push(i);
         count += 1;
         let n = &nodes[i];
         if n.left == NONE && n.right == NONE {
@@ -461,6 +590,7 @@ mod tests {
             list_intern: Some(&mut intern),
             config: &config,
             threshold_type: ThresholdType::F64,
+            calibration: None,
             list: Vec::new(),
         };
         let (offset, inline) = encode_categories(list, &mut ctx).unwrap();

@@ -342,7 +342,7 @@ pub(super) fn parse(
     nodes: Option<usize>,
     config: &WalkerConfig,
     options: &LoadOptions,
-    choices: &Choices,
+    choices: &Choices<'_>,
 ) -> Result<ParsedModel, LoadError> {
     parse_source(Stream::new(reader), nodes, config, options, choices)
 }
@@ -352,7 +352,7 @@ pub(super) fn parse_bytes(
     input: &[u8],
     config: &WalkerConfig,
     options: &LoadOptions,
-    choices: &Choices,
+    choices: &Choices<'_>,
 ) -> Result<ParsedModel, LoadError> {
     let source = Bytes {
         input,
@@ -370,7 +370,7 @@ fn parse_source(
     nodes: Option<usize>,
     config: &WalkerConfig,
     options: &LoadOptions,
-    choices: &Choices,
+    choices: &Choices<'_>,
 ) -> Result<ParsedModel, LoadError> {
     let mut r = Reader {
         source,
@@ -450,6 +450,7 @@ fn parse_source(
         list_intern: choices.bitset_intern.then_some(&mut intern),
         config,
         threshold_type,
+        calibration: choices.calibration,
         list: Vec::new(),
     };
     let mut b = TreeBufs::default();

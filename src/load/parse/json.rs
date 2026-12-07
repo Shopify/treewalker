@@ -98,7 +98,7 @@ pub(super) fn parse(
     reader: impl Read,
     config: &WalkerConfig,
     options: &LoadOptions,
-    choices: &Choices,
+    choices: &Choices<'_>,
 ) -> Result<ParsedModel, LoadError> {
     let mut bytes = validation::document(reader, options.max_json_bytes, "JSON input")?;
     validation::validate_json_depth(&bytes, options.max_json_nesting)?;
@@ -168,6 +168,7 @@ pub(super) fn parse(
         list_intern: choices.bitset_intern.then_some(&mut intern),
         config,
         threshold_type,
+        calibration: choices.calibration,
         list: Vec::new(),
     };
     let mut scratch = OrderScratch::default();

@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::config::{Choices, LoadOptions, WalkerConfig};
+use crate::config::{Calibration, Choices, LoadOptions, WalkerConfig};
 use crate::load::parse;
 use crate::model::Model;
 use crate::{LoadError, ModelFormat};
@@ -59,15 +59,37 @@ impl Forest {
         )
     }
 
+    /// Load a model and grouping configuration file, ordering each split's children by
+    /// empirical visit counts on `calibration` blended with the training-weight prior.
+    pub fn load_calibrated(
+        model_path: impl AsRef<Path>,
+        config_path: impl AsRef<Path>,
+        calibration: Calibration<'_>,
+        options: &LoadOptions,
+    ) -> Result<Self, LoadError> {
+        Self::load_choosing(
+            model_path.as_ref(),
+            config_path.as_ref(),
+            options,
+            &Choices {
+                calibration: Some(calibration),
+                ..Choices::default()
+            },
+        )
+    }
+
     /// [`Self::load_with`] with the layout's `choices`. Binary decoding counts the
     /// model file's nodes first.
     pub(crate) fn load_choosing(
         model_path: &Path,
         config_path: &Path,
         options: &LoadOptions,
-        choices: &Choices,
+        choices: &Choices<'_>,
     ) -> Result<Self, LoadError> {
         let config = WalkerConfig::from_file_with(config_path, options)?;
+        if let Some(cal) = choices.calibration {
+            cal.validate(&config)?;
+        }
         let format = ModelFormat::from_path(model_path)?;
         let file = std::fs::File::open(model_path)?;
         let parsed = parse::parse_file(file, format, &config, options, choices)?;
@@ -82,6 +104,26 @@ impl Forest {
         options: &LoadOptions,
     ) -> Result<Self, LoadError> {
         Self::from_bytes_with(bytes, format, config, options, &Choices::default())
+    }
+
+    /// As [`Self::from_bytes`], ordering each split's children with `calibration`.
+    pub fn from_bytes_calibrated(
+        bytes: &[u8],
+        format: ModelFormat,
+        config: WalkerConfig,
+        calibration: Calibration<'_>,
+        options: &LoadOptions,
+    ) -> Result<Self, LoadError> {
+        Self::from_bytes_with(
+            bytes,
+            format,
+            config,
+            options,
+            &Choices {
+                calibration: Some(calibration),
+                ..Choices::default()
+            },
+        )
     }
 
     /// Load a model from a reader. Binary decoding streams with reusable tree buffers,
@@ -102,14 +144,37 @@ impl Forest {
         Self::from_reader_with(reader, format, config, options, &Choices::default())
     }
 
+    /// As [`Self::from_reader`], ordering each split's children with `calibration`.
+    pub fn from_reader_calibrated(
+        reader: impl Read,
+        format: ModelFormat,
+        config: WalkerConfig,
+        calibration: Calibration<'_>,
+        options: &LoadOptions,
+    ) -> Result<Self, LoadError> {
+        Self::from_reader_with(
+            reader,
+            format,
+            config,
+            options,
+            &Choices {
+                calibration: Some(calibration),
+                ..Choices::default()
+            },
+        )
+    }
+
     /// [`Self::from_reader`] with the layout's `choices`.
     pub(crate) fn from_reader_with(
         reader: impl Read,
         format: ModelFormat,
         config: WalkerConfig,
         options: &LoadOptions,
-        choices: &Choices,
+        choices: &Choices<'_>,
     ) -> Result<Self, LoadError> {
+        if let Some(cal) = choices.calibration {
+            cal.validate(&config)?;
+        }
         let parsed = parse::parse_reader(reader, format, &config, options, choices)?;
         Self::build(parsed, config, options, choices)
     }
@@ -120,8 +185,11 @@ impl Forest {
         format: ModelFormat,
         config: WalkerConfig,
         options: &LoadOptions,
-        choices: &Choices,
+        choices: &Choices<'_>,
     ) -> Result<Self, LoadError> {
+        if let Some(cal) = choices.calibration {
+            cal.validate(&config)?;
+        }
         let parsed = parse::parse_bytes(bytes, format, &config, options, choices)?;
         Self::build(parsed, config, options, choices)
     }

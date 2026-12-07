@@ -207,7 +207,7 @@ pub(super) fn parse(
     nodes: Option<usize>,
     config: &WalkerConfig,
     options: &LoadOptions,
-    choices: &Choices,
+    choices: &Choices<'_>,
 ) -> Result<ParsedModel, LoadError> {
     let mut sections = Sections::new(reader, options.max_json_bytes);
     // The header's text is freed before the first tree.
@@ -263,6 +263,7 @@ pub(super) fn parse(
         list_intern: choices.bitset_intern.then_some(&mut intern),
         config,
         threshold_type: ThresholdType::F64,
+        calibration: choices.calibration,
         list: Vec::new(),
     };
     let mut scratch = OrderScratch::default();
