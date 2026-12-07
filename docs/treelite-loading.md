@@ -231,8 +231,11 @@ builds their row masks, and rows that arrive in order take the sort one pass.
 A `Predictor` takes row-major input with `n_features` values per row and writes
 one output per row. `predict_group` predicts one group, `predict_groups` the
 groups between consecutive offsets (starting at 0, ending at the row count,
-strictly increasing), and `predict_fixed` consecutive groups of one width, the
-last of which may be shorter. Every group has at most `max_group_width` rows;
+strictly increasing), `predict_fixed` consecutive groups of one width, the last
+of which may be shorter, and `predictor.group(&rows)` binds one group so
+`Group::predict_range` can predict row ranges incrementally while computing
+constant feature bins and shared prefix starts at most once. Every group has at
+most `max_group_width` rows;
 empty input is a no-op. A call whose input length is not a multiple of
 `n_features`, whose output length differs from the row count, or whose grouping
 is invalid panics before writing any output. A bad model or data input gives an error; a

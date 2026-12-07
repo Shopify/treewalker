@@ -5,7 +5,10 @@ use super::ablation::valid_lanes;
 use super::{Ablation, Phases, WorkCounters};
 use crate::forest::Forest;
 use crate::model::Model;
+use std::ops::RangeBounds;
+
 use crate::predict::{Groups, Predictor, Stats};
+use crate::predictor::check_range;
 use crate::rules::MAX_LANES;
 
 /// The three stages of a prediction, one value per row.
@@ -135,6 +138,23 @@ impl ResearchPredictor {
         std::mem::take(&mut self.phases)
     }
 
+    /// Bind one group's rows for incremental range prediction with the ablation.
+    /// Same contract as [`Predictor::group`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Predictor::group`].
+    #[must_use]
+    pub fn group<'p, 'd>(&'p mut self, rows: &'d [f64]) -> ResearchGroup<'p, 'd> {
+        let n_rows = self.inner.check_group(rows);
+        ResearchGroup {
+            predictor: self,
+            rows,
+            n_rows,
+            constants_ready: false,
+        }
+    }
+
     /// Predict one group with the ablation, keeping every stage. Each of `stages`'
     /// vectors is resized to the row count; `stages.output` equals what
     /// [`Self::predict_group`] writes.
@@ -152,5 +172,81 @@ impl ResearchPredictor {
         model.apply_margin(&mut stages.raw_margin);
         stages.output.clone_from(&stages.raw_margin);
         model.apply_link(&mut stages.output);
+    }
+}
+
+/// One group bound to a [`ResearchPredictor`], for incremental range prediction under
+/// its ablation, timed or counted.
+pub struct ResearchGroup<'p, 'd> {
+    predictor: &'p mut ResearchPredictor,
+    rows: &'d [f64],
+    n_rows: usize,
+    constants_ready: bool,
+}
+
+impl std::fmt::Debug for ResearchGroup<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResearchGroup")
+            .field("len", &self.n_rows)
+            .field("constants_ready", &self.constants_ready)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResearchGroup<'_, '_> {
+    /// Rows in the bound group.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.n_rows
+    }
+
+    /// Whether the bound group has 0 rows.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.n_rows == 0
+    }
+
+    fn run_range<const STATS: bool>(
+        &mut self,
+        range: impl RangeBounds<usize>,
+        out: &mut [f64],
+        stats: Option<&mut Stats>,
+    ) {
+        let (start, end) = check_range(range, self.n_rows, out.len());
+        if start == end {
+            return;
+        }
+        let nf = self.predictor.inner.model.config.n_features();
+        let first_row =
+            (!std::mem::replace(&mut self.constants_ready, true)).then(|| &self.rows[..nf]);
+        let sub_rows = &self.rows[start * nf..end * nf];
+        let options = self.predictor.variant.options();
+        self.predictor
+            .inner
+            .kernel_range::<STATS, true>(first_row, sub_rows, out, options, stats);
+    }
+
+    /// Predict rows `range` of the bound group with the ablation, without counters.
+    /// Same contract as [`crate::Group::predict_range`].
+    pub fn predict_range(&mut self, range: impl RangeBounds<usize>, out: &mut [f64]) {
+        self.run_range::<false>(range, out, None);
+    }
+
+    /// Predict rows `range` of the bound group with the ablation and count its work,
+    /// adding phase times to [`ResearchPredictor::take_phases`].
+    ///
+    /// Constant bins and shared prefix starts are counted on the first non-empty range
+    /// (`groups == 1`, `bins_computed == 1`) and reused (`0`) on subsequent ranges.
+    pub fn predict_range_counted(
+        &mut self,
+        range: impl RangeBounds<usize>,
+        out: &mut [f64],
+    ) -> WorkCounters {
+        let mut stats = Stats::default();
+        self.run_range::<true>(range, out, Some(&mut stats));
+        self.predictor.phases += stats.phases;
+        stats.counters
     }
 }

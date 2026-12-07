@@ -203,12 +203,26 @@ fn check(profile: &Profile, case: usize, seed: u64, coverage: &mut Coverage) {
     let i128_sums = forest.layout_stats().wide_limbs == 0;
     let mut predictor = forest.predictor();
     let mut out = vec![f64::NAN; n_rows];
+    let mut ranged = vec![f64::NAN; n_rows];
     let mut start = 0;
     for g in &groups {
         let rows = g.len() / model.n_features;
         predictor.predict_group(g, &mut out[start..start + rows]);
+        predict_in_ranges(
+            &mut rng,
+            &mut predictor,
+            g,
+            &mut ranged[start..start + rows],
+        );
         start += rows;
     }
+    same(
+        &ranged,
+        &full,
+        "Group::predict_range against the full walk",
+        &data,
+        &model,
+    );
     let offsets = offsets(&sizes);
     let mut batch = vec![f64::NAN; n_rows];
     forest
@@ -274,16 +288,30 @@ fn check(profile: &Profile, case: usize, seed: u64, coverage: &mut Coverage) {
     let packed = forest_packed.layout_stats().packed;
     if packed {
         let mut predictor = forest_packed.predictor();
+        ranged.fill(f64::NAN);
         let mut start = 0;
         for g in &groups {
             let rows = g.len() / model.n_features;
             predictor.predict_group(g, &mut out[start..start + rows]);
+            predict_in_ranges(
+                &mut rng,
+                &mut predictor,
+                g,
+                &mut ranged[start..start + rows],
+            );
             start += rows;
         }
         same(
             &out,
             &full,
             "predict_group packed against the full walk",
+            &data,
+            &model,
+        );
+        same(
+            &ranged,
+            &full,
+            "Group::predict_range packed against the full walk",
             &data,
             &model,
         );
@@ -323,6 +351,28 @@ fn check(profile: &Profile, case: usize, seed: u64, coverage: &mut Coverage) {
     coverage.chained += usize::from(stats.chain_sets > stats.chain_slots);
     coverage.long_chains += usize::from(stats.chain_sets >= 5 * stats.chains.max(1));
     coverage.packed += usize::from(packed);
+}
+
+/// Predict one group's rows through [`treewalker_gbdt::Group::predict_range`] in a
+/// random cut and order: row `0..1` then the rest, or three slices visited out of order.
+fn predict_in_ranges(
+    rng: &mut Rng,
+    predictor: &mut treewalker_gbdt::Predictor,
+    rows: &[f64],
+    out: &mut [f64],
+) {
+    let mut g = predictor.group(rows);
+    let n = g.len();
+    if rng.chance(0.5) {
+        g.predict_range(..1, &mut out[..1]);
+        g.predict_range(1.., &mut out[1..]);
+    } else {
+        let a = rng.below(n + 1);
+        let b = a + rng.below(n - a + 1);
+        g.predict_range(b..n, &mut out[b..n]);
+        g.predict_range(0..a, &mut out[0..a]);
+        g.predict_range(a..b, &mut out[a..b]);
+    }
 }
 
 /// Panic at the first row whose bits differ.

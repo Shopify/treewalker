@@ -221,6 +221,125 @@ impl Model {
         }
     }
 
+    /// [`Self::kernel_range`] at level `X` ([`Isa`]), inside the level's trampoline.
+    #[inline(always)]
+    pub(super) fn kernel_range_at<
+        X: Isa,
+        const F32: bool,
+        const STATS: bool,
+        const ABLATE: bool,
+        const SHIFT: bool,
+    >(
+        &self,
+        first_row: Option<&[f64]>,
+        sub_rows: &[f64],
+        out: &mut [f64],
+        s: &mut Scratch,
+        options: Options,
+        stats: &mut Stats,
+    ) {
+        if X::NATIVE {
+            return self.kernel_range::<X, F32, STATS, ABLATE, SHIFT>(
+                first_row, sub_rows, out, s, options, stats,
+            );
+        }
+        X::with7(
+            #[inline(always)]
+            |m: &Self, first_row, sub_rows, out, s, options, stats| {
+                m.kernel_range::<X, F32, STATS, ABLATE, SHIFT>(
+                    first_row, sub_rows, out, s, options, stats,
+                );
+            },
+            self,
+            first_row,
+            sub_rows,
+            out,
+            s,
+            options,
+            stats,
+        );
+    }
+
+    /// Outputs of one non-empty sub-range `sub_rows` of a bound group. When `first_row`
+    /// is `Some`, fills the constant features' bins from it and computes the shared
+    /// prefix starts; when `None`, reuses the constant bins and prefix starts in `s`.
+    fn kernel_range<
+        X: Isa,
+        const F32: bool,
+        const STATS: bool,
+        const ABLATE: bool,
+        const SHIFT: bool,
+    >(
+        &self,
+        first_row: Option<&[f64]>,
+        sub_rows: &[f64],
+        out: &mut [f64],
+        s: &mut Scratch,
+        options: Options,
+        stats: &mut Stats,
+    ) {
+        debug_assert_eq!(SHIFT, self.layout.bins.has_shifts(), "the kernel's SHIFT");
+        let options = if ABLATE { options } else { Options::default() };
+        let nf = self.config.n_features();
+        let constant = out.len() == 1 && options.g1_constant;
+        let c = &mut s.common;
+        if let Some(first) = first_row {
+            let t = Clock::<STATS>::start();
+            if constant && core::ptr::eq(first.as_ptr(), sub_rows.as_ptr()) {
+                self.layout.bins.fill_with::<F32>(first, &mut c.bins, true);
+            } else {
+                self.layout.bins.fill_with::<F32>(first, &mut c.bins, false);
+                if constant {
+                    self.layout
+                        .bins
+                        .fill_varying::<F32>(&sub_rows[..nf], &mut c.bins);
+                }
+            }
+            let t = t.lap(&mut stats.phases.bins);
+            self.prefix_starts_at::<X, STATS, ABLATE, SHIFT>(c, &mut stats.counters);
+            t.lap(&mut stats.phases.prefix);
+            if STATS {
+                stats.counters.groups += 1;
+                stats.counters.bins_computed += 1;
+            }
+        } else if constant {
+            let t = Clock::<STATS>::start();
+            self.layout
+                .bins
+                .fill_varying::<F32>(&sub_rows[..nf], &mut c.bins);
+            t.lap(&mut stats.phases.bins);
+        }
+        let held = if options.width_dispatch {
+            out.len()
+        } else {
+            s.common.max_rows
+        };
+        let c = &mut s.common;
+        macro_rules! group {
+            ($m:ty, $c:ty, $q:expr, $u:expr) => {
+                self.masked_group_at::<X, F32, $m, $c, STATS, ABLATE, SHIFT>(
+                    sub_rows, out, c, $q, $u, options, stats,
+                )
+            };
+        }
+        match Width::of(held) {
+            _ if held > WIDE_ROWS => group!(Unit<X>, Slot, &mut s.slots, rows::units(held)),
+            Width::W32 if constant => {
+                self.constant_group_at::<X, STATS, ABLATE, SHIFT>(out, c, options, stats);
+            }
+            Width::W32 => group!(u32, u32, &mut s.q32, 1),
+            Width::W64 => group!(u64, u64, &mut s.q64, 1),
+            Width::W128 => group!(Wide<2, X>, Handle, &mut s.handles, 1),
+            Width::W256 => group!(Wide<4, X>, Handle, &mut s.handles, 1),
+            Width::W512 => group!(Wide<8, X>, Handle, &mut s.handles, 1),
+            Width::W1024 => group!(Wide<16, X>, Handle, &mut s.handles, 1),
+            _ => unreachable!("wider groups take runtime-width masks"),
+        }
+        let t = Clock::<STATS>::start();
+        self.finalize_at::<X>(out);
+        t.lap(&mut stats.phases.finish);
+    }
+
     /// [`Self::prefix_starts`] at level `X` ([`Isa`]): where the build dispatches, out of line,
     /// with the body compiled inside the level's trampoline; elsewhere inlined.
     #[cfg_attr(not(dispatch), inline(always))]

@@ -165,4 +165,50 @@ impl Predictor {
             Level::V4 => at!(isa::V4),
         }
     }
+
+    /// Run one non-empty sub-range of a bound group through the kernel. When
+    /// `first_row` is `Some`, fills constant bins and computes shared prefix starts;
+    /// when `None`, reuses those already in the workspace.
+    pub(crate) fn kernel_range<const STATS: bool, const ABLATE: bool>(
+        &mut self,
+        first_row: Option<&[f64]>,
+        sub_rows: &[f64],
+        out: &mut [f64],
+        options: Options,
+        stats: Option<&mut Stats>,
+    ) {
+        let model: &Model = &self.model;
+        let Workspace { kernel: s, idle } = &mut self.workspace;
+        debug_assert!(STATS == stats.is_some(), "a counted call gives its stats");
+        let stats = stats.unwrap_or(idle);
+        macro_rules! at {
+            ($x:ty) => {
+                match (model.threshold_type, model.layout.bins.has_shifts()) {
+                    (ThresholdType::F64, false) => model
+                        .kernel_range_at::<$x, false, STATS, ABLATE, false>(
+                            first_row, sub_rows, out, s, options, stats,
+                        ),
+                    (ThresholdType::F64, true) => model
+                        .kernel_range_at::<$x, false, STATS, ABLATE, true>(
+                            first_row, sub_rows, out, s, options, stats,
+                        ),
+                    (ThresholdType::F32, false) => model
+                        .kernel_range_at::<$x, true, STATS, ABLATE, false>(
+                            first_row, sub_rows, out, s, options, stats,
+                        ),
+                    (ThresholdType::F32, true) => model
+                        .kernel_range_at::<$x, true, STATS, ABLATE, true>(
+                            first_row, sub_rows, out, s, options, stats,
+                        ),
+                }
+            };
+        }
+        match self.level {
+            Level::Native => at!(Native),
+            #[cfg(dispatch)]
+            Level::V3 => at!(isa::V3),
+            #[cfg(dispatch)]
+            Level::V4 => at!(isa::V4),
+        }
+    }
 }

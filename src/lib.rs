@@ -52,9 +52,12 @@
 //! let mut out = vec![0.0; 5];
 //! predictor.predict_groups(&data, &[0, 3, 5], &mut out);
 //!
-//! // One group, or consecutive groups of a fixed width.
+//! // One group, consecutive groups of a fixed width, or incremental ranges of a group.
 //! predictor.predict_group(&data[..3 * n_features], &mut out[..3]);
 //! predictor.predict_fixed(&data, 3, &mut out); // groups of 3 and 2 rows
+//! let mut group = predictor.group(&data[..3 * n_features]);
+//! group.predict_range(..1, &mut out[..1]);
+//! group.predict_range(1.., &mut out[1..3]);
 //! # Ok(())
 //! # }
 //! ```
@@ -132,7 +135,7 @@ pub use config::{LoadOptions, WalkerConfig, WalkerConfigBuilder};
 pub use error::LoadError;
 pub use forest::Forest;
 pub use load::parse::ModelFormat;
-pub use predictor::Predictor;
+pub use predictor::{Group, Predictor};
 
 // The README's and the loading guide's Rust examples compile as doctests.
 #[cfg(doctest)]
@@ -147,6 +150,9 @@ const _: () = {
     const fn send<T: Send>() {}
     send_sync::<Forest>();
     send::<Predictor>();
+    send::<Group<'_, '_>>();
     #[cfg(feature = "research")]
     send::<research::ResearchPredictor>();
+    #[cfg(feature = "research")]
+    send::<research::ResearchGroup<'_, '_>>();
 };

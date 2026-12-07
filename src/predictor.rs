@@ -6,6 +6,7 @@
     reason = "keeps the production call path independent of the research builds"
 )]
 
+use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
 use crate::forest::Forest;
@@ -117,7 +118,132 @@ impl Forest {
     }
 }
 
+/// One group bound to a [`Predictor`], for predicting row ranges incrementally while
+/// computing constant feature bins and shared prefix starts at most once.
+///
+/// Create one with [`Predictor::group`] and call [`Self::predict_range`] on the row
+/// ranges needed, such as `0..1` first and `1..len` only when row `0`'s output leaves a
+/// stopping condition unmet. Every range writes the exact values
+/// [`Predictor::predict_group`] would write for those rows.
+pub struct Group<'p, 'd> {
+    pub(crate) predictor: &'p mut Predictor,
+    pub(crate) rows: &'d [f64],
+    pub(crate) n_rows: usize,
+    pub(crate) constants_ready: bool,
+}
+
+impl std::fmt::Debug for Group<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Group")
+            .field("len", &self.n_rows)
+            .field("constants_ready", &self.constants_ready)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Group<'_, '_> {
+    /// Rows in the bound group.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.n_rows
+    }
+
+    /// Whether the bound group has 0 rows.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.n_rows == 0
+    }
+
+    /// Predict rows `range` of the bound group into `out`.
+    ///
+    /// Constant feature bins and shared prefix starts are computed on the first
+    /// non-empty range and reused across later calls on this [`Group`]. Single-row
+    /// ranges walk varying splits as constants; wider ranges run at the narrowest mask
+    /// width that holds `range`'s rows. Empty ranges are a no-op.
+    ///
+    /// # Panics
+    ///
+    /// Panics, before writing any output, if `range`'s start exceeds its end, if its
+    /// end exceeds [`Self::len`], or if `out.len()` differs from the range's row count.
+    #[inline]
+    pub fn predict_range(&mut self, range: impl RangeBounds<usize>, out: &mut [f64]) {
+        let (start, end) = check_range(range, self.n_rows, out.len());
+        if start == end {
+            return;
+        }
+        let nf = self.predictor.model.config.n_features();
+        let first_row =
+            (!std::mem::replace(&mut self.constants_ready, true)).then(|| &self.rows[..nf]);
+        let sub_rows = &self.rows[start * nf..end * nf];
+        self.predictor.kernel_range::<false, false>(
+            first_row,
+            sub_rows,
+            out,
+            Options::default(),
+            None,
+        );
+    }
+}
+
+/// Resolve `range` against `n_rows` and check that `out_len` matches its length.
+#[inline(always)]
+pub(crate) fn check_range(
+    range: impl RangeBounds<usize>,
+    n_rows: usize,
+    out_len: usize,
+) -> (usize, usize) {
+    let start = match range.start_bound() {
+        Bound::Included(&s) => s,
+        Bound::Excluded(&s) => s
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("range start past {s} overflows usize")),
+        Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        Bound::Included(&e) => e
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("range end past {e} exceeds group length {n_rows}")),
+        Bound::Excluded(&e) => e,
+        Bound::Unbounded => n_rows,
+    };
+    assert!(start <= end, "range start {start} exceeds end {end}");
+    assert!(
+        end <= n_rows,
+        "range end {end} exceeds group length {n_rows}"
+    );
+    let len = end - start;
+    assert!(
+        out_len == len,
+        "output length {out_len} differs from range length {len}"
+    );
+    (start, end)
+}
+
 impl Predictor {
+    /// Bind one group's rows for incremental range prediction with [`Group::predict_range`].
+    ///
+    /// Checks the group's shape up front without binning or walking until the first
+    /// non-empty [`Group::predict_range`] call.
+    ///
+    /// # Panics
+    ///
+    /// If `rows.len()` is not a multiple of `n_features`, or if the group has more than
+    /// `max_group_width` rows. In debug builds, also panics if a constant feature a
+    /// split reads differs across the group's rows.
+    #[inline]
+    #[must_use]
+    pub fn group<'p, 'd>(&'p mut self, rows: &'d [f64]) -> Group<'p, 'd> {
+        let n_rows = self.check_group(rows);
+        Group {
+            predictor: self,
+            rows,
+            n_rows,
+            constants_ready: false,
+        }
+    }
+
     /// Predict one group: every row of `rows` belongs to the same entity.
     ///
     /// # Panics
@@ -167,6 +293,26 @@ impl Predictor {
     #[inline(always)]
     fn production(&mut self, data: &[f64], out: &mut [f64], groups: Groups<'_>) {
         self.kernel::<false, false>(data, out, groups, Options::default(), None, true);
+    }
+
+    /// Panic unless `rows` is a valid single group, returning its row count.
+    #[inline(always)]
+    pub(crate) fn check_group(&self, rows: &[f64]) -> usize {
+        let config = &self.model.config;
+        let (nf, max_width) = (config.n_features(), config.max_group_width());
+        assert!(
+            rows.len().is_multiple_of(nf),
+            "input length {} is not a multiple of n_features {nf}",
+            rows.len()
+        );
+        let n_rows = rows.len() / nf;
+        assert!(
+            n_rows <= max_width,
+            "group of {n_rows} rows exceeds max_group_width {max_width}"
+        );
+        #[cfg(debug_assertions)]
+        self.check_constant(rows, nf, Groups::One);
+        n_rows
     }
 
     /// Panic unless the call's input and output lengths match the model and the

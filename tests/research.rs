@@ -104,16 +104,30 @@ fn every_variant_matches_production() {
             r.predict_groups(&data, &offsets, &mut batch);
             same(&batch, &production, &format!("{name} batch {variant:?}"));
             let (mut timed, mut counted) = (vec![f64::NAN; n], vec![f64::NAN; n]);
+            let (mut ranged, mut ranged_counted) = (vec![f64::NAN; n], vec![f64::NAN; n]);
             for w in offsets.windows(2) {
-                let (a, b) = (w[0], w[1]);
-                r.predict_group(&data[2 * a..2 * b], &mut timed[a..b]);
-                r.predict_group_counted(&data[2 * a..2 * b], &mut counted[a..b]);
+                let (lo, hi) = (w[0], w[1]);
+                let rows = &data[2 * lo..2 * hi];
+                r.predict_group(rows, &mut timed[lo..hi]);
+                r.predict_group_counted(rows, &mut counted[lo..hi]);
+                let mut grp = r.group(rows);
+                grp.predict_range(..1, &mut ranged[lo..=lo]);
+                grp.predict_range(1.., &mut ranged[lo + 1..hi]);
+                let mut gc = r.group(rows);
+                gc.predict_range_counted(..1, &mut ranged_counted[lo..=lo]);
+                gc.predict_range_counted(1.., &mut ranged_counted[lo + 1..hi]);
             }
             same(&timed, &production, &format!("{name} timed {variant:?}"));
             same(
                 &counted,
                 &production,
                 &format!("{name} counted {variant:?}"),
+            );
+            same(&ranged, &production, &format!("{name} ranged {variant:?}"));
+            same(
+                &ranged_counted,
+                &production,
+                &format!("{name} ranged counted {variant:?}"),
             );
             let mut stages = Stages::default();
             r.predict_group_stages(&data[..256], &mut stages);
@@ -506,4 +520,48 @@ fn staged_calls_check_their_input_before_resizing() {
     assert!(err.is_err(), "129 rows exceed max_group_width 128");
     assert_eq!(stages.tree_sum.len(), 4);
     assert!(stages.tree_sum.iter().all(|v| v.is_nan()));
+}
+
+#[test]
+fn group_ranges_count_constants_and_prefix_starts_once() {
+    let data = values("data.bin");
+    let group_rows = &data[..32 * 2];
+    let forest = load("categories_left.bin", &LoadOptions::default());
+    let mut want = [0.0; 32];
+    let full = forest
+        .research_predictor(Ablation::default())
+        .predict_group_counted(group_rows, &mut want);
+
+    let mut r = forest.research_predictor(Ablation::default());
+    let mut got = [f64::NAN; 32];
+    let mut g = r.group(group_rows);
+    assert_eq!(g.len(), 32);
+    assert!(!g.is_empty());
+    assert!(format!("{g:?}").contains("ResearchGroup"));
+
+    // Empty ranges do no work and leave constant setup deferred.
+    let empty = g.predict_range_counted(4..4, &mut []);
+    assert_eq!(empty, WorkCounters::default());
+
+    // First non-empty range: single row at a non-zero offset computes constant bins
+    // and prefix starts once, and walks varying splits as constants.
+    let c_mid = g.predict_range_counted(5..6, &mut got[5..6]);
+    assert_eq!(c_mid.groups, 1);
+    assert_eq!(c_mid.bins_computed, 1);
+    assert_eq!(c_mid.single_rows, 1);
+    assert_eq!(c_mid.prefix_steps, full.prefix_steps);
+
+    // Later ranges reuse constant bins and prefix starts.
+    let c_head = g.predict_range_counted(..5, &mut got[..5]);
+    assert_eq!(c_head.groups, 0);
+    assert_eq!(c_head.bins_computed, 0);
+    assert_eq!(c_head.single_rows, 0);
+    assert_eq!(c_head.prefix_steps, 0);
+
+    let c_tail = g.predict_range_counted(6.., &mut got[6..]);
+    assert_eq!(c_tail.groups, 0);
+    assert_eq!(c_tail.bins_computed, 0);
+    assert_eq!(c_tail.prefix_steps, 0);
+
+    same(&got, &want, "non-zero single row then prefix and suffix");
 }
