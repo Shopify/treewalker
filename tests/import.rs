@@ -9,7 +9,9 @@ use serde::Deserialize;
 use simd_json::{OwnedValue as Value, prelude::*};
 use std::io::Cursor;
 use treewalker_gbdt::research::Ablation;
-use treewalker_gbdt::{Calibration, Forest, LoadError, LoadOptions, ModelFormat, WalkerConfig};
+use treewalker_gbdt::{
+    Calibration, FeatureBound, Forest, LoadError, LoadOptions, ModelFormat, WalkerConfig,
+};
 
 fn config(width: usize) -> WalkerConfig {
     WalkerConfig::builder(2)
@@ -1287,4 +1289,162 @@ fn calibrated_loads_preserve_predictions_and_flip_drifted_splits() {
     cal.predictor().predict_fixed(&probe, 1, &mut c_out);
     assert_eq!(u_out, [1.0, 2.0, 3.0, 4.0]);
     assert_eq!(bits(&c_out), bits(&u_out));
+}
+
+#[test]
+fn load_pruned_removes_unreachable_subtrees_and_validates_bounds() {
+    let opts = LoadOptions::default();
+
+    for (lo, hi) in [(5.0, 4.0), (f64::NAN, 1.0), (0.0, f64::NAN)] {
+        assert!(matches!(
+            FeatureBound::non_nan(0, lo, hi),
+            Err(LoadError::MalformedConfig(_))
+        ));
+    }
+    let oob_feat = [FeatureBound::non_nan(2, 0.0, 10.0).unwrap()];
+    assert!(matches!(
+        Forest::from_bytes_pruned(
+            &bytes("sigmoid_f64.bin"),
+            ModelFormat::TreeliteBinaryV4,
+            config(8),
+            &oob_feat,
+            None,
+            &opts,
+        ),
+        Err(LoadError::MalformedConfig(m)) if m.contains("bound feature 2 >= n_features 2")
+    ));
+    let dup = [
+        FeatureBound::non_nan(0, 0.0, 10.0).unwrap(),
+        FeatureBound::non_nan(0, 1.0, 5.0).unwrap(),
+    ];
+    assert!(matches!(
+        Forest::from_reader_pruned(
+            Cursor::new(bytes("sigmoid_f64.bin")),
+            ModelFormat::TreeliteBinaryV4,
+            config(8),
+            &dup,
+            None,
+            &opts,
+        ),
+        Err(LoadError::MalformedConfig(m)) if m.contains("duplicate bound on feature 0")
+    ));
+    let strict = [FeatureBound::non_nan(0, 10.0, 20.0).unwrap()];
+    assert!(matches!(
+        Forest::load_pruned(
+            fixtures::path("sigmoid_f64.bin"),
+            fixtures::path("walker_config.json"),
+            &strict,
+            Some(Calibration::new(&[5.0, 0.0])),
+            &opts,
+        ),
+        Err(LoadError::MalformedConfig(m)) if m.contains("violates bound")
+    ));
+    assert!(matches!(
+        Forest::from_bytes_pruned(
+            &bytes("sigmoid_f64.bin"),
+            ModelFormat::TreeliteBinaryV4,
+            config(8),
+            &strict,
+            Some(Calibration::new(&[f64::NAN, 0.0])),
+            &opts,
+        ),
+        Err(LoadError::MalformedConfig(m)) if m.contains("violates bound")
+    ));
+
+    let json = br#"{"threshold_type":"float64","leaf_output_type":"float64","num_feature":2,"task_type":"kRegressor","average_tree_output":false,"num_target":1,"num_class":[1],"leaf_vector_shape":[1,1],"target_id":[0],"class_id":[0],"postprocessor":"identity","sigmoid_alpha":1.0,"ratio_c":1.0,"base_scores":[0.0],"attributes":"{}","trees":[{"num_nodes":7,"has_categorical_split":false,"nodes":[{"node_id":0,"split_feature_id":0,"default_left":true,"node_type":"numerical_test_node","comparison_op":"<=","threshold":100.0,"left_child":1,"right_child":2,"data_count":1000},{"node_id":1,"split_feature_id":0,"default_left":true,"node_type":"numerical_test_node","comparison_op":"<=","threshold":50.0,"left_child":3,"right_child":4,"data_count":900},{"node_id":2,"split_feature_id":1,"default_left":false,"node_type":"numerical_test_node","comparison_op":"<=","threshold":0.0,"left_child":5,"right_child":6,"data_count":100},{"node_id":3,"leaf_value":1.0,"data_count":450},{"node_id":4,"leaf_value":2.0,"data_count":450},{"node_id":5,"leaf_value":3.0,"data_count":90},{"node_id":6,"leaf_value":4.0,"data_count":10}]}]}"#;
+    let unpruned = Forest::from_bytes(json, ModelFormat::TreeliteJson, config(8), &opts).unwrap();
+    assert!(unpruned.feature_bounds().is_empty());
+    assert_eq!(unpruned.nodes().len(), 7);
+    assert!(unpruned.layout_stats().varying_share > 0.0);
+
+    // With allow_nan = true and default_left = true at node 0, NaN still goes left so
+    // node 0 stays intact.
+    let nan_bound = [FeatureBound::non_nan(0, 200.0, f64::INFINITY)
+        .unwrap()
+        .with_nan(true)];
+    let with_nan = Forest::from_bytes_pruned(
+        json,
+        ModelFormat::TreeliteJson,
+        config(8),
+        &nan_bound,
+        None,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(with_nan.feature_bounds(), &nan_bound);
+    assert_eq!(with_nan.nodes().len(), 7);
+    let nan_probe = [f64::NAN, 5.0, 250.0, 5.0];
+    let (mut want_nan, mut got_nan) = ([0.0; 2], [0.0; 2]);
+    unpruned
+        .predictor()
+        .predict_group(&nan_probe, &mut want_nan);
+    with_nan.predictor().predict_group(&nan_probe, &mut got_nan);
+    assert_eq!(bits(&got_nan), bits(&want_nan));
+
+    // With allow_nan = false on f0 >= 200 and live PGO rows [250.0, 5.0]:
+    // - node 0 and its 3-node left subtree vanish (7 -> 3 nodes, varying_share -> 0.0);
+    // - the surviving root (f1 <= 0) flips from training left-heavy (90 vs 10) to live right-heavy.
+    let f0_future = [FeatureBound::non_nan(0, 200.0, f64::INFINITY).unwrap()];
+    let live_rows = [[250.0, 5.0]; 8];
+    let pruned_pgo = Forest::from_bytes_pruned(
+        json,
+        ModelFormat::TreeliteJson,
+        config(8),
+        &f0_future,
+        Some(Calibration::new(live_rows.as_flattened())),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(pruned_pgo.feature_bounds(), &f0_future);
+    assert_eq!(pruned_pgo.nodes().len(), 3);
+    assert_eq!(pruned_pgo.layout_stats().varying_share, 0.0);
+    assert!(!pruned_pgo.nodes()[0].heavy_is_left());
+
+    let valid_probe = [200.0, -1.0, 500.0, -1.0, 200.0, 5.0, 999.0, f64::NAN];
+    let (mut u_out, mut p_out) = ([0.0; 4], [0.0; 4]);
+    unpruned
+        .predictor()
+        .predict_fixed(&valid_probe, 1, &mut u_out);
+    pruned_pgo
+        .predictor()
+        .predict_fixed(&valid_probe, 1, &mut p_out);
+    assert_eq!(u_out, [3.0, 3.0, 4.0, 4.0]);
+    assert_eq!(bits(&p_out), bits(&u_out));
+
+    // Unsorted bounds are normalized by feature index; collapsing both features reduces
+    // the entire tree to one leaf (4.0).
+    let both_unsorted = [
+        FeatureBound::non_nan(1, 1.0, f64::INFINITY)
+            .unwrap()
+            .with_nan(true),
+        FeatureBound::non_nan(0, 200.0, f64::INFINITY).unwrap(),
+    ];
+    let single = Forest::from_bytes_pruned(
+        json,
+        ModelFormat::TreeliteJson,
+        config(8),
+        &both_unsorted,
+        None,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(single.feature_bounds()[0].feature(), 0);
+    assert_eq!(single.feature_bounds()[1].feature(), 1);
+    assert_eq!(single.nodes().len(), 1);
+    assert!(single.nodes()[0].is_leaf());
+    assert_eq!(single.nodes()[0].value, 4.0);
+
+    // Sibling-leaf collapse when surviving children are bit-identical leaves.
+    let eq_leaves = br#"{"threshold_type":"float64","leaf_output_type":"float64","num_feature":2,"task_type":"kRegressor","average_tree_output":false,"num_target":1,"num_class":[1],"leaf_vector_shape":[1,1],"target_id":[0],"class_id":[0],"postprocessor":"identity","sigmoid_alpha":1.0,"ratio_c":1.0,"base_scores":[0.0],"attributes":"{}","trees":[{"num_nodes":3,"has_categorical_split":false,"nodes":[{"node_id":0,"split_feature_id":0,"default_left":true,"node_type":"numerical_test_node","comparison_op":"<=","threshold":10.0,"left_child":1,"right_child":2,"data_count":100},{"node_id":1,"leaf_value":2.5,"data_count":60},{"node_id":2,"leaf_value":2.5,"data_count":40}]}]}"#;
+    let collapsed = Forest::from_bytes_pruned(
+        eq_leaves,
+        ModelFormat::TreeliteJson,
+        config(8),
+        &[FeatureBound::non_nan(1, -1.0, 1.0).unwrap()],
+        None,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(collapsed.nodes().len(), 1);
+    assert_eq!(collapsed.nodes()[0].value, 2.5);
 }

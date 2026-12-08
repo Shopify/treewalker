@@ -271,9 +271,10 @@ fn main() -> Result<(), LoadError> {
 width, and `predictor.group(&rows)` binds one group so `predict_range` can
 evaluate sub-ranges while computing constant bins and shared prefix starts once.
 `Forest::from_reader` and `from_bytes` accept an explicit `ModelFormat`
-and a `WalkerConfig` (`load_calibrated`, `from_bytes_calibrated` and
-`from_reader_calibrated` also take a `Calibration` sample of serving rows to
-order each split's fall-through child by live visit frequency); build a
+and a `WalkerConfig` (`load_calibrated` / `from_bytes_calibrated` / `from_reader_calibrated` also
+take a `Calibration` sample of serving rows to order each split's fall-through
+child by live visit frequency, and `load_pruned` / `from_bytes_pruned` /
+`from_reader_pruned` fold branches outside declared `FeatureBound`s); build a
 configuration in code with
 `WalkerConfig::builder(n_features).max_group_width(w).varying([..]).build()?`.
 The builder requires the varying features, so a forgotten list is an error

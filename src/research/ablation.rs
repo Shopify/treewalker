@@ -194,6 +194,7 @@ impl LoadAblation {
             predicate_dedup: !self.disable_predicate_dedup,
             pack: self.pack,
             calibration: None,
+            bounds: &[],
         }
     }
 }

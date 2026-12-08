@@ -90,6 +90,91 @@ impl Default for LoadOptions {
     }
 }
 
+/// Known serving range for one numeric feature, used at load time to prune branches
+/// that no valid serving input can reach.
+///
+/// Pass to [`Forest::load_pruned`](crate::Forest::load_pruned),
+/// [`Forest::from_bytes_pruned`](crate::Forest::from_bytes_pruned) or
+/// [`Forest::from_reader_pruned`](crate::Forest::from_reader_pruned). Unlike
+/// [`Calibration`], which only reorders children and leaves every output unchanged for
+/// any input, a [`FeatureBound`] removes unreachable subtrees (and collapses splits
+/// whose surviving children are bit-identical leaves): [`Predictor`](crate::Predictor)
+/// enforces declared bounds on every call in both debug and release builds, including
+/// after loading a saved layout file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureBound {
+    pub(crate) feature: usize,
+    pub(crate) min: f64,
+    pub(crate) max: f64,
+    pub(crate) allow_nan: bool,
+}
+
+impl FeatureBound {
+    /// Bound `feature` to `min..=max` (finite or `±inf`), with `NaN` forbidden
+    /// (`allow_nan = false`).
+    ///
+    /// Returns [`LoadError::MalformedConfig`] if `min` or `max` is `NaN` or `min > max`.
+    pub fn non_nan(feature: usize, min: f64, max: f64) -> Result<Self, LoadError> {
+        if min.is_nan() || max.is_nan() || min > max {
+            return Err(LoadError::MalformedConfig(format!(
+                "feature {feature} bound [{min}, {max}] requires non-NaN min <= max"
+            )));
+        }
+        Ok(Self {
+            feature,
+            min,
+            max,
+            allow_nan: false,
+        })
+    }
+
+    /// Allow `NaN` inputs in addition to `min..=max`. Splits fold only when `NaN`
+    /// (`default_left`) and `min..=max` take the same child.
+    #[inline]
+    #[must_use]
+    pub const fn with_nan(mut self, allow_nan: bool) -> Self {
+        self.allow_nan = allow_nan;
+        self
+    }
+
+    /// The bounded feature index.
+    #[inline]
+    #[must_use]
+    pub const fn feature(&self) -> usize {
+        self.feature
+    }
+
+    /// Inclusive lower bound on non-`NaN` values.
+    #[inline]
+    #[must_use]
+    pub const fn min(&self) -> f64 {
+        self.min
+    }
+
+    /// Inclusive upper bound on non-`NaN` values.
+    #[inline]
+    #[must_use]
+    pub const fn max(&self) -> f64 {
+        self.max
+    }
+
+    /// Whether `NaN` values may appear on this feature at serving time.
+    #[inline]
+    #[must_use]
+    pub const fn allow_nan(&self) -> bool {
+        self.allow_nan
+    }
+
+    #[inline]
+    pub(crate) fn accepts(&self, val: f64) -> bool {
+        if val.is_nan() {
+            self.allow_nan
+        } else {
+            val >= self.min && val <= self.max
+        }
+    }
+}
+
 /// Representative row-major serving inputs used at load time to order each split's
 /// children by empirical traversal frequency instead of training weights alone.
 ///
@@ -160,6 +245,55 @@ pub(crate) struct Choices<'a> {
     pub(crate) pack: Option<bool>,
     /// Optional serving sample used to calibrate heavy-child ordering.
     pub(crate) calibration: Option<Calibration<'a>>,
+    /// Declared numeric bounds used to prune unreachable branches.
+    pub(crate) bounds: &'a [FeatureBound],
+}
+
+impl Choices<'_> {
+    pub(crate) fn validate_specialization(
+        &self,
+        config: &WalkerConfig,
+    ) -> Result<Vec<FeatureBound>, LoadError> {
+        if let Some(cal) = self.calibration {
+            cal.validate(config)?;
+        }
+        if self.bounds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let nf = config.n_features();
+        let mut sorted = self.bounds.to_vec();
+        sorted.sort_unstable_by_key(FeatureBound::feature);
+        for pair in sorted.windows(2) {
+            if pair[0].feature == pair[1].feature {
+                return Err(LoadError::MalformedConfig(format!(
+                    "duplicate bound on feature {}",
+                    pair[0].feature
+                )));
+            }
+        }
+        for b in &sorted {
+            if b.feature >= nf {
+                return Err(LoadError::MalformedConfig(format!(
+                    "bound feature {} >= n_features {nf}",
+                    b.feature
+                )));
+            }
+        }
+        if let Some(cal) = self.calibration {
+            for (r, row) in cal.rows().chunks_exact(nf).enumerate() {
+                for b in &sorted {
+                    let v = row[b.feature];
+                    if !b.accepts(v) {
+                        return Err(LoadError::MalformedConfig(format!(
+                            "calibration row {r} feature {} value {v} violates bound [{}, {}] (allow_nan = {})",
+                            b.feature, b.min, b.max, b.allow_nan
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(sorted)
+    }
 }
 
 impl Default for Choices<'_> {
@@ -171,6 +305,7 @@ impl Default for Choices<'_> {
             predicate_dedup: true,
             pack: None,
             calibration: None,
+            bounds: &[],
         }
     }
 }

@@ -256,7 +256,8 @@ pub(super) fn parse(
     // The checks that do not depend on the tree count, before the first tree; one
     // tree stands in for the count, which is checked after the last.
     metadata(1).validate(config)?;
-    let mut decoded = Decoded::new(nodes)?;
+    let sorted_bounds = choices.validate_specialization(config)?;
+    let mut decoded = Decoded::new(nodes.filter(|_| sorted_bounds.is_empty()))?;
     let mut intern = ListIntern::default();
     let mut ctx = ParseContext {
         decoded: &mut decoded,
@@ -264,6 +265,7 @@ pub(super) fn parse(
         config,
         threshold_type: ThresholdType::F64,
         calibration: choices.calibration,
+        bounds: sorted_bounds,
         list: Vec::new(),
     };
     let mut scratch = OrderScratch::default();

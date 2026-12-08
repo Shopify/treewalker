@@ -443,7 +443,8 @@ fn parse_source(
         base_scores,
     };
     let output = meta.validate(config)?;
-    let mut decoded = Decoded::new(nodes)?;
+    let sorted_bounds = choices.validate_specialization(config)?;
+    let mut decoded = Decoded::new(nodes.filter(|_| sorted_bounds.is_empty()))?;
     let mut intern = super::tree::ListIntern::default();
     let mut ctx = ParseContext {
         decoded: &mut decoded,
@@ -451,6 +452,7 @@ fn parse_source(
         config,
         threshold_type,
         calibration: choices.calibration,
+        bounds: sorted_bounds,
         list: Vec::new(),
     };
     let mut b = TreeBufs::default();

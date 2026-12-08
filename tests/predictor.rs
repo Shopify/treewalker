@@ -8,7 +8,7 @@ use common::bits::bits;
 use common::fixtures;
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use treewalker_gbdt::{Forest, LoadOptions, ModelFormat, Predictor, WalkerConfig};
+use treewalker_gbdt::{FeatureBound, Forest, LoadOptions, ModelFormat, Predictor, WalkerConfig};
 
 /// The two-feature sigmoid fixture: feature 0 varies, feature 1 is constant.
 fn forest(max_group_width: usize) -> Forest {
@@ -486,5 +486,58 @@ fn group_ranges_match_whole_groups_in_any_order() {
             }
             assert_eq!(bits(&rev), bits(&want), "last row then prefix for {w}");
         }
+    }
+}
+
+#[test]
+fn out_of_bound_inputs_are_rejected_in_debug_and_release() {
+    let config = WalkerConfig::builder(2)
+        .max_group_width(8)
+        .varying([0])
+        .build()
+        .unwrap();
+    let bounds = [FeatureBound::non_nan(0, 0.0, 10.0).unwrap()];
+    let f = Forest::from_bytes_pruned(
+        &fixtures::bytes("sigmoid_f64.bin"),
+        ModelFormat::TreeliteBinaryV4,
+        config,
+        &bounds,
+        None,
+        &LoadOptions::default(),
+    )
+    .unwrap();
+
+    for bad_val in [-0.5, 10.5, f64::NAN] {
+        let mut p = f.predictor();
+        let mut out = [f64::NAN; 2];
+        let input = [1.0, 0.25, bad_val, 0.25];
+        let err = catch_unwind(AssertUnwindSafe(|| p.predict_group(&input, &mut out))).unwrap_err();
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(msg.contains("violates declared bound"), "{msg}");
+        assert!(out.iter().all(|v| v.is_nan()));
+
+        let mut p2 = f.predictor();
+        let mut out2 = [f64::NAN; 2];
+        let err_fix =
+            catch_unwind(AssertUnwindSafe(|| p2.predict_fixed(&input, 1, &mut out2))).unwrap_err();
+        let msg_fix = err_fix
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(msg_fix.contains("violates declared bound"), "{msg_fix}");
+        assert!(out2.iter().all(|v| v.is_nan()));
+
+        let err_grp = catch_unwind(AssertUnwindSafe(|| {
+            let _ = p.group(&input);
+        }))
+        .unwrap_err();
+        let msg_grp = err_grp
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(msg_grp.contains("violates declared bound"), "{msg_grp}");
     }
 }

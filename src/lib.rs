@@ -131,7 +131,7 @@ mod rng;
 #[path = "../tests/common/flood.rs"]
 mod flood;
 
-pub use config::{Calibration, LoadOptions, WalkerConfig, WalkerConfigBuilder};
+pub use config::{Calibration, FeatureBound, LoadOptions, WalkerConfig, WalkerConfigBuilder};
 pub use error::LoadError;
 pub use forest::Forest;
 pub use load::parse::ModelFormat;
@@ -150,6 +150,7 @@ const _: () = {
     const fn send<T: Send>() {}
     send_sync::<Forest>();
     send_sync::<Calibration<'_>>();
+    send_sync::<FeatureBound>();
     send::<Predictor>();
     send::<Group<'_, '_>>();
     #[cfg(feature = "research")]

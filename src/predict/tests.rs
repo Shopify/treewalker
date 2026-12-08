@@ -86,6 +86,7 @@ fn case(seed: u64) -> Case {
         predicate_dedup: !rng.chance(0.1),
         pack: *rng.pick(&[Some(true), None]),
         calibration: None,
+        bounds: &[],
     };
     let forest = Forest::from_reader_with(
         std::io::Cursor::new(&bytes),

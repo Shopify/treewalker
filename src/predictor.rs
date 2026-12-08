@@ -312,6 +312,9 @@ impl Predictor {
         );
         #[cfg(debug_assertions)]
         self.check_constant(rows, nf, Groups::One);
+        if !self.model.feature_bounds.is_empty() {
+            self.check_bounds(rows, nf);
+        }
         n_rows
     }
 
@@ -361,6 +364,27 @@ impl Predictor {
         }
         #[cfg(debug_assertions)]
         self.check_constant(data, nf, groups);
+        if !self.model.feature_bounds.is_empty() {
+            self.check_bounds(data, nf);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn check_bounds(&self, data: &[f64], nf: usize) {
+        for (r, row) in data.chunks_exact(nf).enumerate() {
+            for b in &self.model.feature_bounds {
+                let v = row[b.feature()];
+                assert!(
+                    b.accepts(v),
+                    "feature {} value {v} in row {r} violates declared bound [{}, {}] (allow_nan = {})",
+                    b.feature(),
+                    b.min(),
+                    b.max(),
+                    b.allow_nan()
+                );
+            }
+        }
     }
 
     /// Panic unless every constant feature a split reads is equal in every row of each

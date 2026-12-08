@@ -28,9 +28,9 @@ const FIELDS: usize = 7;
 /// does not compare them: a file loads in any build of its schema version and target.
 const WRITER: std::ops::Range<usize> = 1..3;
 
-fn header() -> Vec<u8> {
+fn header_version(version: &str) -> Vec<u8> {
     format!(
-        "{MAGIC}v2\0{}\0build={}\0{}\0{}\0{}\0links={}\0",
+        "{MAGIC}{version}\0{}\0build={}\0{}\0{}\0{}\0links={}\0",
         env!("CARGO_PKG_VERSION"),
         env!("TREEWALKER_BUILD_ID"),
         std::env::consts::ARCH,
@@ -39,6 +39,10 @@ fn header() -> Vec<u8> {
         crate::load::layout::LINK_STRIDE
     )
     .into_bytes()
+}
+
+fn header() -> Vec<u8> {
+    header_version("v2")
 }
 
 fn open_layout(path: &Path) -> Result<(std::fs::File, usize), LoadError> {
@@ -193,16 +197,26 @@ impl Forest {
             fields += usize::from(byte[0] == 0);
             found.push(byte[0]);
         }
-        if fields < FIELDS || !same_format(&found, &ours) {
+        let has_bounds = if fields == FIELDS && same_format(&found, &ours) {
+            false
+        } else if fields == FIELDS && same_format(&found, &header_version("v2+bounds")) {
+            true
+        } else {
             return Err(mismatch(&found));
-        }
-        Self::read_body(r).map_err(error)
+        };
+        Self::read_body(r, has_bounds).map_err(error)
     }
 
-    fn read_body<R: Read>(r: &mut Decoder<R>) -> io::Result<Self> {
+    fn read_body<R: Read>(r: &mut Decoder<R>, has_bounds: bool) -> io::Result<Self> {
         let config_hash = u64::get(r)?;
         let threshold_type = crate::model::ThresholdType::get(r)?;
         let mut model = crate::model::Model::get(r)?;
+        if has_bounds {
+            model.feature_bounds = Vec::<crate::config::FeatureBound>::get(r)?;
+            if model.feature_bounds.is_empty() {
+                return Err(invalid("v2+bounds layout has empty feature bounds"));
+            }
+        }
         if r.at != r.total
             || fingerprint(&model.config)? != config_hash
             || model.threshold_type != threshold_type
@@ -239,7 +253,13 @@ impl Forest {
     }
 
     pub(crate) fn save_layout_impl(&self, path: impl AsRef<Path>) -> Result<(), LoadError> {
-        self.write_layout(path.as_ref(), &header()).map_err(error)
+        let ver = if self.model.feature_bounds.is_empty() {
+            "v2"
+        } else {
+            "v2+bounds"
+        };
+        self.write_layout(path.as_ref(), &header_version(ver))
+            .map_err(error)
     }
 
     fn write_layout(&self, path: &Path, header: &[u8]) -> io::Result<()> {
@@ -248,6 +268,9 @@ impl Forest {
         fingerprint(&self.model.config)?.put(&mut w)?;
         self.model.threshold_type.put(&mut w)?;
         self.model.put(&mut w)?;
+        if !self.model.feature_bounds.is_empty() {
+            self.model.feature_bounds.put(&mut w)?;
+        }
         w.inner.write_all(&w.checksum.finish().to_le_bytes())?;
         w.inner.flush()
     }
@@ -322,6 +345,7 @@ mod tests {
         for (field, theirs) in [
             (0, "v1"),
             (0, "v0"),
+            (0, "v3"),
             (3, "other"),
             (4, "0"),
             (5, "neither"),

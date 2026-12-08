@@ -58,7 +58,11 @@ arguments, and `Forest::load_with` takes `LoadOptions` with the two paths.
 `Forest::load_calibrated`, `from_bytes_calibrated` and `from_reader_calibrated`
 additionally take `Calibration::new(&rows)`, a row-major sample of serving
 inputs used to order each split's fall-through child by empirical visit counts
-(breaking ties by training weights), without changing predictions.
+(breaking ties by training weights), without changing predictions. When numeric
+features have known serving ranges, `Forest::load_pruned`, `from_bytes_pruned`
+and `from_reader_pruned` take `&[FeatureBound]` (and optional `Calibration`) to
+prune unreachable branches before ordering surviving splits; `Predictor`
+enforces declared bounds on every input row in both debug and release builds.
 Path-based loading recognizes exactly `.bin`, `.json` and `.txt`; other extensions
 return an error pointing to explicit format selection.
 

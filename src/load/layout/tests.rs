@@ -25,6 +25,7 @@ fn choices(rng: &mut Rng) -> Choices<'static> {
         predicate_dedup: !rng.chance(0.2),
         pack: *rng.pick_mod(&[Some(true), None, Some(false)]),
         calibration: None,
+        bounds: &[],
     }
 }
 

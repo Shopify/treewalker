@@ -10,11 +10,11 @@ use std::hint::select_unpredictable;
 
 use super::decoded::{Decoded, Packed};
 use crate::LoadError;
-use crate::config::{Calibration, WalkerConfig};
+use crate::config::{Calibration, FeatureBound, WalkerConfig};
 use crate::load::layout::MAX_NODES;
 use crate::model::{
     FLAG_CATEGORICAL, FLAG_DEFAULT_LEFT, FLAG_INLINE_CAT, FLAG_VARYING, NONE, ThresholdType,
-    VaryingPredicate,
+    VaryingPredicate, threshold_go_left,
 };
 
 // ---------------------------------------------------------------------------
@@ -26,6 +26,7 @@ use crate::model::{
 /// The parsers build a `Vec<TempNode>` per tree (preserving original tree
 /// structure with left/right child indices), then [`order_tree`] adds it to the
 /// decoded forest in heavy-first preorder.
+#[derive(Clone, Copy)]
 pub struct TempNode {
     pub value: f64,
     /// Children's indices in the tree; [`NONE`] for a leaf.
@@ -60,6 +61,8 @@ pub struct ParseContext<'a> {
     pub config: &'a WalkerConfig,
     pub threshold_type: ThresholdType,
     pub calibration: Option<Calibration<'a>>,
+    /// Sorted feature bounds for dead-branch pruning.
+    pub bounds: Vec<FeatureBound>,
     /// A split's categories, sorted and distinct.
     pub list: Vec<u32>,
 }
@@ -84,6 +87,9 @@ pub struct OrderScratch {
     validation_seen: Vec<bool>,
     validation_stack: Vec<usize>,
     hits: Vec<u64>,
+    pruned: Vec<TempNode>,
+    compact: Vec<TempNode>,
+    remap: Vec<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -169,6 +175,45 @@ pub fn order_tree(
     ctx: &mut ParseContext<'_>,
     scratch: &mut OrderScratch,
 ) -> Result<(), LoadError> {
+    let mut pruned_buf = std::mem::take(&mut scratch.pruned);
+    let result = order_tree_inner(
+        temp,
+        root_idx,
+        category_start,
+        ctx,
+        scratch,
+        &mut pruned_buf,
+    );
+    scratch.pruned = pruned_buf;
+    result
+}
+
+fn order_tree_inner(
+    raw_temp: &[TempNode],
+    raw_root: usize,
+    category_start: u32,
+    ctx: &mut ParseContext<'_>,
+    scratch: &mut OrderScratch,
+    pruned_buf: &mut Vec<TempNode>,
+) -> Result<(), LoadError> {
+    let (temp, root_idx): (&[TempNode], usize) = if !ctx.bounds.is_empty() {
+        validate_tree(raw_temp, raw_root, scratch)?;
+        if prune_into(
+            raw_temp,
+            raw_root,
+            &ctx.bounds,
+            ctx.threshold_type,
+            pruned_buf,
+            scratch,
+        )? {
+            (pruned_buf.as_slice(), 0)
+        } else {
+            (raw_temp, raw_root)
+        }
+    } else {
+        (raw_temp, raw_root)
+    };
+
     let calibrated = if let Some(cal) = ctx.calibration.filter(|c| !c.rows().is_empty()) {
         validate_tree(temp, root_idx, scratch)?;
         check_node_total(ctx.decoded.node_count(), temp.len())?;
@@ -223,6 +268,105 @@ pub fn order_tree(
         scratch.leaves.len() as u32,
         varying,
     )
+}
+
+/// Fold numeric splits in `temp` whose outcomes are determined by `bounds` (and
+/// collapse split nodes whose surviving children are bit-identical leaves). When at
+/// least one node changes, writes the compacted preorder tree rooted at `0` into `out`
+/// and returns `Ok(true)`.
+fn prune_into(
+    temp: &[TempNode],
+    root_idx: usize,
+    bounds: &[FeatureBound],
+    threshold_type: ThresholdType,
+    out: &mut Vec<TempNode>,
+    scratch: &mut OrderScratch,
+) -> Result<bool, LoadError> {
+    let n = temp.len();
+    out.clear();
+    LoadError::reserve(out.try_reserve(n))?;
+    out.extend_from_slice(temp);
+    scratch.remap.clear();
+    LoadError::reserve(scratch.remap.try_reserve(n))?;
+    scratch.remap.extend(0..n as u32);
+
+    let f32_cmp = matches!(threshold_type, ThresholdType::F32);
+    let mut changed = false;
+    for &u in scratch.visit_order.iter().rev() {
+        let tn = out[u];
+        if tn.left == NONE {
+            continue;
+        }
+        let l = scratch.remap[tn.left as usize] as usize;
+        let r = scratch.remap[tn.right as usize] as usize;
+        if tn.flags & FLAG_CATEGORICAL == 0
+            && let Ok(bi) =
+                bounds.binary_search_by_key(&(tn.feature as usize), FeatureBound::feature)
+        {
+            let b = &bounds[bi];
+            let default_left = tn.flags & FLAG_DEFAULT_LEFT != 0;
+            let (max_left, min_right) = if f32_cmp {
+                (
+                    threshold_go_left::<true>(b.max(), tn.value),
+                    !threshold_go_left::<true>(b.min(), tn.value),
+                )
+            } else {
+                (
+                    threshold_go_left::<false>(b.max(), tn.value),
+                    !threshold_go_left::<false>(b.min(), tn.value),
+                )
+            };
+            if max_left && (!b.allow_nan() || default_left) {
+                scratch.remap[u] = l as u32;
+                changed = true;
+                continue;
+            }
+            if min_right && (!b.allow_nan() || !default_left) {
+                scratch.remap[u] = r as u32;
+                changed = true;
+                continue;
+            }
+        }
+        let (nl, nr) = (out[l], out[r]);
+        if nl.left == NONE && nr.left == NONE && nl.value.to_bits() == nr.value.to_bits() {
+            out[u] = TempNode::leaf(nl.value, (nl.weight + nr.weight).min(f64::MAX));
+            changed = true;
+            continue;
+        }
+        out[u].left = l as u32;
+        out[u].right = r as u32;
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let new_root = scratch.remap[root_idx] as usize;
+    scratch.compact.clear();
+    LoadError::reserve(scratch.compact.try_reserve(n))?;
+    scratch.stack.clear();
+    scratch.remap.fill(NONE);
+    scratch.remap[new_root] = 0;
+    scratch.compact.push(out[new_root]);
+    scratch.stack.push(new_root);
+    while let Some(old_u) = scratch.stack.pop() {
+        let new_u = scratch.remap[old_u] as usize;
+        let tn = out[old_u];
+        if tn.left == NONE {
+            continue;
+        }
+        let (old_l, old_r) = (tn.left as usize, tn.right as usize);
+        let new_l = scratch.compact.len() as u32;
+        scratch.remap[old_l] = new_l;
+        scratch.compact.push(out[old_l]);
+        let new_r = scratch.compact.len() as u32;
+        scratch.remap[old_r] = new_r;
+        scratch.compact.push(out[old_r]);
+        scratch.compact[new_u].left = new_l;
+        scratch.compact[new_u].right = new_r;
+        scratch.stack.push(old_r);
+        scratch.stack.push(old_l);
+    }
+    std::mem::swap(out, &mut scratch.compact);
+    Ok(true)
 }
 
 /// Route `cal`'s rows through a topology-validated tree and accumulate subtree visit
@@ -588,6 +732,7 @@ mod tests {
             config: &config,
             threshold_type: ThresholdType::F64,
             calibration: None,
+            bounds: Vec::new(),
             list: Vec::new(),
         };
         let (offset, inline) = encode_categories(list, &mut ctx).unwrap();

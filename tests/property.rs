@@ -20,7 +20,7 @@ use common::model::{self, Feature, Model, Precision, Settings};
 use common::rng::{Rng, mix};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use treewalker_gbdt::research::{Ablation, LoadAblation};
-use treewalker_gbdt::{Calibration, Forest, LoadOptions, ModelFormat};
+use treewalker_gbdt::{Calibration, FeatureBound, Forest, LoadOptions, ModelFormat};
 
 const DEFAULT_SEED: u64 = 0x7EE5_A1C3_2026_1008;
 
@@ -278,26 +278,30 @@ fn check(profile: &Profile, case: usize, seed: u64, coverage: &mut Coverage) {
     );
     // Every categorical feature's rank fields packed: the walks that shift, on a
     // group at a time and on the batch.
-    // Profile-guided child ordering on a sample of the generated rows preserves
-    // every row's exact prediction.
+    // Profile-guided child ordering and tight domain-bound pruning over the generated
+    // rows preserve every row's exact prediction (both F64 and F32).
     if rng.chance(0.5) {
         let sample_rows = n_rows.min(16);
-        let cal_forest = Forest::from_bytes_calibrated(
+        let derived_bounds = derive_bounds(&data, model.n_features, &mut rng);
+        let cal = Calibration::new(&data[..sample_rows * model.n_features]);
+        let pruned_forest = Forest::from_bytes_pruned(
             &bytes,
             format,
             config.clone(),
-            Calibration::new(&data[..sample_rows * model.n_features]),
+            &derived_bounds,
+            Some(cal),
             &LoadOptions::default(),
         )
-        .unwrap_or_else(|e| panic!("load calibrated: {e}; {}", describe(&model)));
+        .unwrap_or_else(|e| panic!("load pruned: {e}; {}", describe(&model)));
+        assert!(pruned_forest.nodes().len() <= forest.nodes().len());
         let mut cal_out = vec![f64::NAN; n_rows];
-        cal_forest
+        pruned_forest
             .predictor()
             .predict_groups(&data, &offsets, &mut cal_out);
         same(
             &cal_out,
             &full,
-            "calibrated forest against the full walk",
+            "pruned+calibrated forest against the unpruned full walk",
             &data,
             &model,
         );
@@ -397,6 +401,36 @@ fn predict_in_ranges(
         g.predict_range(0..a, &mut out[0..a]);
         g.predict_range(a..b, &mut out[a..b]);
     }
+}
+
+/// Derive sound [`FeatureBound`]s covering every row in `data` for up to 4 randomly
+/// chosen features, exercising both `allow_nan = false` and `allow_nan = true`.
+fn derive_bounds(data: &[f64], nf: usize, rng: &mut Rng) -> Vec<FeatureBound> {
+    let mut bounds = Vec::new();
+    let count = rng.below(4).min(nf);
+    for step in 0..count {
+        let f = (rng.below(nf) + step) % nf;
+        if bounds.iter().any(|b: &FeatureBound| b.feature() == f) {
+            continue;
+        }
+        let (mut lo, mut hi, mut has_nan, mut has_num) =
+            (f64::INFINITY, f64::NEG_INFINITY, false, false);
+        for row in data.chunks_exact(nf) {
+            let v = row[f];
+            if v.is_nan() {
+                has_nan = true;
+            } else {
+                has_num = true;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if !has_num {
+            (lo, hi) = (0.0, 0.0);
+        }
+        bounds.push(FeatureBound::non_nan(f, lo, hi).unwrap().with_nan(has_nan));
+    }
+    bounds
 }
 
 /// Panic at the first row whose bits differ.
