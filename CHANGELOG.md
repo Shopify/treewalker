@@ -30,8 +30,9 @@
   `--calibration` and repeatable `--bound` flags and checks saved layouts against an
   unpruned, uncalibrated reference forest. On the 800-tree public categorical model
   with one varying feature bounded to `[1.5, +inf]`, `load_pruned` with calibration
-  shrinks the node pool from 3.09 to 2.66 MiB and predicts groups of 64 rows in 50.9 µs
-  against 54.8 µs on an Intel Xeon Platinum 8581C (1.08x).
+  shrinks the node pool from 3.09 to 2.66 MiB and predicts groups of 64 rows on an
+  Intel Xeon Platinum 8581C in 52.2 µs against 55.6 µs in the default build (1.07x;
+  50.9 µs against 54.8 µs, 1.08x, with `-C target-cpu=native`).
 - Under `research`, `Forest::fallthrough_counts` reports constant- and varying-split
   sequential fall-through counts on a row sample.
 
