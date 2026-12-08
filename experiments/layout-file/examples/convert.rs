@@ -55,25 +55,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..LoadOptions::default()
     };
     let cal_rows = cal_path.map(read_calibration).transpose()?;
+    let uncalibrated = Forest::load_with(model, config, &options)?;
     let forest = match &cal_rows {
         Some(rows) => Forest::load_calibrated(model, config, Calibration::new(rows), &options)?,
-        None => Forest::load_with(model, config, &options)?,
+        None => uncalibrated.clone(),
     };
     // Beside the destination, so that the rename stays within one file system.
     let new = format!("{layout}.new");
     forest.save_layout(&new)?;
     let saved = Forest::load_layout(&new)?;
-    let widest = forest.config().max_group_width().min(ROWS);
+    let widest = uncalibrated.config().max_group_width().min(ROWS);
     let mut widths = vec![1, widest];
     widths.dedup();
     for width in widths {
-        let rows = rows(&forest, width);
-        let predict = |forest: &Forest| {
-            let mut out = vec![0.0; rows.len() / forest.config().n_features()];
-            forest.predictor().predict_fixed(&rows, width, &mut out);
+        let rows = rows(&uncalibrated, width);
+        let predict = |target: &Forest| {
+            let mut out = vec![0.0; rows.len() / target.config().n_features()];
+            target.predictor().predict_fixed(&rows, width, &mut out);
             out
         };
-        let (expected, actual) = (predict(&forest), predict(&saved));
+        let (expected, actual) = (predict(&uncalibrated), predict(&saved));
         if let Some(row) =
             (0..expected.len()).find(|&i| expected[i].to_bits() != actual[i].to_bits())
         {
@@ -88,9 +89,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(cal) = &cal_rows
         && !cal.is_empty()
     {
-        let n = cal.len() / forest.config().n_features();
+        let n = cal.len() / uncalibrated.config().n_features();
         let (mut expected, mut actual) = (vec![0.0; n], vec![0.0; n]);
-        forest.predictor().predict_fixed(cal, 1, &mut expected);
+        uncalibrated
+            .predictor()
+            .predict_fixed(cal, 1, &mut expected);
         saved.predictor().predict_fixed(cal, 1, &mut actual);
         if let Some(row) =
             (0..expected.len()).find(|&i| expected[i].to_bits() != actual[i].to_bits())
