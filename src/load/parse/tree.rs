@@ -169,19 +169,19 @@ pub fn order_tree(
     ctx: &mut ParseContext<'_>,
     scratch: &mut OrderScratch,
 ) -> Result<(), LoadError> {
-    let prior = if let Some(cal) = ctx.calibration.filter(|c| !c.rows().is_empty()) {
+    let calibrated = if let Some(cal) = ctx.calibration.filter(|c| !c.rows().is_empty()) {
         validate_tree(temp, root_idx, scratch)?;
         check_node_total(ctx.decoded.node_count(), temp.len())?;
         calibrate_hits(temp, root_idx, cal, ctx, scratch)?;
-        search_positions(temp, root_idx, Some(cal.prior_weight()), scratch);
-        Some(cal.prior_weight())
+        search_positions(temp, root_idx, true, scratch);
+        true
     } else {
         if !(root_idx == 0 && forward_positions(temp, scratch)) {
             validate_tree(temp, root_idx, scratch)?;
-            search_positions(temp, root_idx, None, scratch);
+            search_positions(temp, root_idx, false, scratch);
         }
         check_node_total(ctx.decoded.node_count(), temp.len())?;
-        None
+        false
     };
     let decoded = &mut *ctx.decoded;
     let (splits, extent) = decoded.parts();
@@ -204,7 +204,7 @@ pub fn order_tree(
         let (wl, wr) = child_weights(
             temp,
             &scratch.hits,
-            prior,
+            calibrated,
             tn.left as usize,
             tn.right as usize,
         );
@@ -294,45 +294,43 @@ fn count_leaf_hits<const F32: bool>(
     }
 }
 
-/// Left and right child weights: training weights when uncalibrated or when zero
-/// calibration rows reached the split, else empirical visit counts plus `prior`
-/// distributed by the split's local training share.
+/// Whether the left child goes first (`idx + 1`): by empirical visit count when
+/// calibrated, breaking equal visit counts (including `0 == 0` unvisited splits) by
+/// the model's training weights.
+#[inline]
+fn calibrated_heavy_left(
+    temp: &[TempNode],
+    hits: &[u64],
+    calibrated: bool,
+    l: usize,
+    r: usize,
+) -> bool {
+    if calibrated {
+        let (hl, hr) = (hits[l], hits[r]);
+        if hl != hr {
+            return hl > hr;
+        }
+    }
+    temp[l].weight >= temp[r].weight
+}
+
+/// Left and right child weights for [`heavy_share`]: empirical visit counts when at
+/// least one calibration row reached the split, else the model's training weights.
 #[inline]
 fn child_weights(
     temp: &[TempNode],
     hits: &[u64],
-    prior: Option<f64>,
+    calibrated: bool,
     l: usize,
     r: usize,
 ) -> (f64, f64) {
-    let (tl, tr) = (temp[l].weight, temp[r].weight);
-    let Some(alpha) = prior else {
-        return (tl, tr);
-    };
-    let (hl, hr) = (hits[l], hits[r]);
-    if hl == 0 && hr == 0 {
-        return (tl, tr);
+    if calibrated {
+        let (hl, hr) = (hits[l], hits[r]);
+        if hl != 0 || hr != 0 {
+            return (hl as f64, hr as f64);
+        }
     }
-    let (pl, pr) = train_shares(tl, tr);
-    (alpha.mul_add(pl, hl as f64), alpha.mul_add(pr, hr as f64))
-}
-
-#[inline]
-fn train_shares(mut left: f64, mut right: f64) -> (f64, f64) {
-    let mut total = left + right;
-    if total.is_infinite() {
-        left *= 0.5;
-        right *= 0.5;
-        total = left + right;
-    }
-    if total > 0.0 {
-        (
-            (left / total).clamp(0.0, 1.0),
-            (right / total).clamp(0.0, 1.0),
-        )
-    } else {
-        (0.5, 0.5)
-    }
+    (temp[l].weight, temp[r].weight)
 }
 
 /// Positions when every child's index exceeds its parent's and the root is node 0,
@@ -424,7 +422,7 @@ fn forward_positions(temp: &[TempNode], s: &mut OrderScratch) -> bool {
 
 /// Positions by a depth-first search from `root_idx`, heavy child first, for trees
 /// [`validate_tree`] accepted.
-fn search_positions(temp: &[TempNode], root_idx: usize, prior: Option<f64>, s: &mut OrderScratch) {
+fn search_positions(temp: &[TempNode], root_idx: usize, calibrated: bool, s: &mut OrderScratch) {
     let total = temp.len();
     s.visit_order.clear();
     s.heavy_left.clear();
@@ -441,8 +439,7 @@ fn search_positions(temp: &[TempNode], root_idx: usize, prior: Option<f64>, s: &
             continue;
         }
         let (l, r) = (tn.left as usize, tn.right as usize);
-        let (wl, wr) = child_weights(temp, &s.hits, prior, l, r);
-        if wl >= wr {
+        if calibrated_heavy_left(temp, &s.hits, calibrated, l, r) {
             s.heavy_left[old_idx] = true;
             s.stack.push(r);
             s.stack.push(l);

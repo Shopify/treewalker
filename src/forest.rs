@@ -60,7 +60,7 @@ impl Forest {
     }
 
     /// Load a model and grouping configuration file, ordering each split's children by
-    /// empirical visit counts on `calibration` blended with the training-weight prior.
+    /// empirical visit counts on `calibration` (breaking ties by training weights).
     pub fn load_calibrated(
         model_path: impl AsRef<Path>,
         config_path: impl AsRef<Path>,

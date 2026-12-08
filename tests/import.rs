@@ -1142,22 +1142,8 @@ fn lightgbm_rejects_unsupported_malformed_and_capped_inputs() {
 fn calibrated_loads_preserve_predictions_and_flip_drifted_splits() {
     let opts = LoadOptions::default();
     let cal_empty = Calibration::new(&[]);
-    assert_eq!(cal_empty.prior_weight(), Calibration::DEFAULT_PRIOR_WEIGHT);
+    assert!(cal_empty.rows().is_empty());
     assert!(format!("{cal_empty:?}").contains("Calibration"));
-
-    for bad in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert!(matches!(
-            Calibration::new(&[]).with_prior_weight(bad),
-            Err(LoadError::MalformedConfig(_))
-        ));
-    }
-    assert_eq!(
-        Calibration::new(&[])
-            .with_prior_weight(0.0)
-            .unwrap()
-            .prior_weight(),
-        0.0
-    );
 
     // Non-multiple row lengths fail before reading the model, across all three loaders.
     let bad_cal = Calibration::new(&[1.0, 2.0, 3.0]);
@@ -1277,6 +1263,23 @@ fn calibrated_loads_preserve_predictions_and_flip_drifted_splits() {
     let unvisited = cal.nodes()[0].skip as usize;
     assert!(!cal.nodes()[unvisited].heavy_is_left());
     assert_eq!(cal.nodes()[unvisited].heavy, uncal.nodes()[1].heavy);
+
+    // Equal empirical visit counts (2 left, 2 right at root; 1 left, 1 right at each
+    // child) break ties by training weights: root stays left-heavy (1000: 900 vs 100),
+    // node 1 stays right-heavy (10 vs 890), and node 2 stays left-heavy (90 vs 10).
+    let tie_rows = [50.0, -1.0, 50.0, 5.0, 200.0, -1.0, 200.0, 5.0];
+    let tied = Forest::from_bytes_calibrated(
+        json,
+        ModelFormat::TreeliteJson,
+        config(8),
+        Calibration::new(&tie_rows),
+        &opts,
+    )
+    .unwrap();
+    assert!(tied.nodes()[0].heavy_is_left());
+    assert_eq!(tied.nodes()[0].heavy, 32_768);
+    assert!(!tied.nodes()[1].heavy_is_left());
+    assert!(tied.nodes()[tied.nodes()[0].skip as usize].heavy_is_left());
 
     let probe = [50.0, -1.0, 50.0, 5.0, 200.0, -1.0, 200.0, 5.0];
     let (mut u_out, mut c_out) = ([0.0; 4], [0.0; 4]);
