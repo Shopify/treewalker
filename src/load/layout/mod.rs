@@ -729,6 +729,10 @@ impl BinMap {
 
     /// Fill only the varying features' slots in `bins` from `row`, for a single-row
     /// range of a group whose constant features are already in `bins`.
+    ///
+    /// Kept separate from [`Self::fill_with`] rather than sharing a slice helper:
+    /// factoring [`Self::fill_with`]'s loop perturbed post-LTO basic-block layout in
+    /// the existing `predict_group` kernels (`asm_identity.py`).
     #[inline]
     pub(crate) fn fill_varying<const F32: bool>(&self, row: &[f64], bins: &mut [u32]) {
         debug_assert_eq!(F32, self.f32);
