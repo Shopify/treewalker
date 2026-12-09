@@ -63,7 +63,7 @@ pub(crate) fn parse_reader(
     format: ModelFormat,
     config: &WalkerConfig,
     options: &LoadOptions,
-    choices: &Choices,
+    choices: &Choices<'_>,
 ) -> Result<ParsedModel, LoadError> {
     match format {
         ModelFormat::TreeliteBinaryV4 => binary::parse(reader, None, config, options, choices),
@@ -86,7 +86,7 @@ pub(crate) fn parse_file(
     format: ModelFormat,
     config: &WalkerConfig,
     options: &LoadOptions,
-    choices: &Choices,
+    choices: &Choices<'_>,
 ) -> Result<ParsedModel, LoadError> {
     match format {
         ModelFormat::TreeliteBinaryV4 => {
@@ -119,7 +119,7 @@ pub(crate) fn parse_bytes(
     format: ModelFormat,
     config: &WalkerConfig,
     options: &LoadOptions,
-    choices: &Choices,
+    choices: &Choices<'_>,
 ) -> Result<ParsedModel, LoadError> {
     match format {
         ModelFormat::TreeliteBinaryV4 => binary::parse_bytes(bytes, config, options, choices),

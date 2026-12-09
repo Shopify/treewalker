@@ -6,8 +6,9 @@ mod common;
 
 use common::bits::bits;
 use common::fixtures;
+use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use treewalker_gbdt::{Forest, LoadOptions, ModelFormat, Predictor, WalkerConfig};
+use treewalker_gbdt::{FeatureBound, Forest, LoadOptions, ModelFormat, Predictor, WalkerConfig};
 
 /// The two-feature sigmoid fixture: feature 0 varies, feature 1 is constant.
 fn forest(max_group_width: usize) -> Forest {
@@ -64,6 +65,11 @@ fn empty_input_is_a_no_op() {
     p.predict_group(&[], &mut []);
     p.predict_groups(&[], &[0], &mut []);
     p.predict_fixed(&[], 5, &mut []);
+    let mut g = p.group(&[]);
+    assert_eq!(g.len(), 0);
+    assert!(g.is_empty());
+    g.predict_range(0..0, &mut []);
+    g.predict_range(.., &mut []);
 }
 
 #[test]
@@ -382,5 +388,156 @@ fn reused_predictors_match_fresh_ones() {
                 .predict_group(&data[2 * s..2 * e], &mut want[s..e]);
         }
         assert_eq!(bits(&got), bits(&want), "alternating groups in one call");
+    }
+}
+
+#[test]
+fn group_ranges_reject_invalid_bounds_without_writing_output() {
+    rejects("group of 33 rows exceeds max_group_width 32", 0, |p, _| {
+        let _ = p.group(&rows(33));
+    });
+    rejects(
+        "input length 7 is not a multiple of n_features 2",
+        0,
+        |p, _| {
+            let _ = p.group(&rows(4)[..7]);
+        },
+    );
+    #[cfg(debug_assertions)]
+    {
+        let mut bad = rows(4);
+        bad[2 * 3 + 1] = 0.5;
+        rejects(
+            "constant feature 1 differs within a group: 0.25 in its first row, 0.5 in row 3",
+            0,
+            |p, _| {
+                let _ = p.group(&bad);
+            },
+        );
+    }
+
+    rejects("range start 3 exceeds end 2", 4, |p, out| {
+        #[expect(clippy::reversed_empty_ranges, reason = "testing inverted bounds")]
+        p.group(&rows(4)).predict_range(3..2, out);
+    });
+    rejects("range end 5 exceeds group length 4", 5, |p, out| {
+        p.group(&rows(4)).predict_range(0..5, out);
+    });
+    rejects(
+        &format!("range end past {} exceeds group length 4", usize::MAX),
+        4,
+        |p, out| {
+            p.group(&rows(4)).predict_range(0..=usize::MAX, out);
+        },
+    );
+    rejects(
+        &format!("range start past {} overflows usize", usize::MAX),
+        4,
+        |p, out| {
+            p.group(&rows(4))
+                .predict_range((Bound::Excluded(usize::MAX), Bound::Unbounded), out);
+        },
+    );
+    rejects(
+        "output length 1 differs from range length 2",
+        1,
+        |p, out| {
+            p.group(&rows(4)).predict_range(1..3, out);
+        },
+    );
+}
+
+#[test]
+fn group_ranges_match_whole_groups_in_any_order() {
+    let constants = [0.25, -3.0, -1.0, f64::NAN, 0.0, -2.0];
+    let widths = [1, 2, 5, 16, 17, 32];
+    for forest in [forest(32), prefix_forest()] {
+        let mut p = forest.predictor();
+        for (i, &w) in widths.iter().enumerate() {
+            let data = rows_with_constant(w, constants[i % constants.len()]);
+            let mut want = vec![f64::NAN; w];
+            forest.predictor().predict_group(&data, &mut want);
+
+            // Speculative row 0, then the remainder.
+            let mut got = vec![f64::NAN; w];
+            {
+                let mut g = p.group(&data);
+                assert_eq!(g.len(), w);
+                assert!(!g.is_empty());
+                assert!(format!("{g:?}").contains("Group"));
+                g.predict_range(0..0, &mut []);
+                g.predict_range(..1, &mut got[..1]);
+                g.predict_range(1.., &mut got[1..]);
+                g.predict_range(w..w, &mut []);
+            }
+            assert_eq!(bits(&got), bits(&want), "0..1 then 1..{w}");
+
+            // Single-row probe at the last row first, then the prefix, then an overlap.
+            let mut rev = vec![f64::NAN; w];
+            {
+                let last = w - 1;
+                let mut g = p.group(&data);
+                g.predict_range(last..=last, &mut rev[last..w]);
+                g.predict_range(..last, &mut rev[..last]);
+                let mid = w / 2;
+                let mut check_mid = [f64::NAN; 1];
+                g.predict_range(mid..=mid, &mut check_mid);
+                assert_eq!(bits(&check_mid), bits(&want[mid..=mid]));
+            }
+            assert_eq!(bits(&rev), bits(&want), "last row then prefix for {w}");
+        }
+    }
+}
+
+#[test]
+fn out_of_bound_inputs_are_rejected_in_debug_and_release() {
+    let config = WalkerConfig::builder(2)
+        .max_group_width(8)
+        .varying([0])
+        .build()
+        .unwrap();
+    let bounds = [FeatureBound::non_nan(0, 0.0, 10.0).unwrap()];
+    let f = Forest::from_bytes_pruned(
+        &fixtures::bytes("sigmoid_f64.bin"),
+        ModelFormat::TreeliteBinaryV4,
+        config,
+        &bounds,
+        None,
+        &LoadOptions::default(),
+    )
+    .unwrap();
+
+    for bad_val in [-0.5, 10.5, f64::NAN] {
+        let mut p = f.predictor();
+        let mut out = [f64::NAN; 2];
+        let input = [1.0, 0.25, bad_val, 0.25];
+        let err = catch_unwind(AssertUnwindSafe(|| p.predict_group(&input, &mut out))).unwrap_err();
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(msg.contains("violates declared bound"), "{msg}");
+        assert!(out.iter().all(|v| v.is_nan()));
+
+        let mut p2 = f.predictor();
+        let mut out2 = [f64::NAN; 2];
+        let err_fix =
+            catch_unwind(AssertUnwindSafe(|| p2.predict_fixed(&input, 1, &mut out2))).unwrap_err();
+        let msg_fix = err_fix
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(msg_fix.contains("violates declared bound"), "{msg_fix}");
+        assert!(out2.iter().all(|v| v.is_nan()));
+
+        let err_grp = catch_unwind(AssertUnwindSafe(|| {
+            let _ = p.group(&input);
+        }))
+        .unwrap_err();
+        let msg_grp = err_grp
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(msg_grp.contains("violates declared bound"), "{msg_grp}");
     }
 }

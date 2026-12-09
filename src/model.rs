@@ -207,7 +207,7 @@ impl VaryingPredicate {
 
     /// The predicate on `feature` with a parsed node's `flags` and `value`.
     #[inline]
-    const fn new(feature: u32, flags: u8, value: f64) -> Self {
+    pub(crate) const fn new(feature: u32, flags: u8, value: f64) -> Self {
         let default_left = flags & FLAG_DEFAULT_LEFT != 0;
         if flags & FLAG_CATEGORICAL == 0 {
             Self::Num {
@@ -445,6 +445,8 @@ pub(crate) struct Model {
     /// Each varying predicate's threshold as the sweep's bound, by predicate
     /// ([`crate::predict::sweep_bounds`]).
     pub(crate) bounds: Vec<u64>,
+    /// Declared numeric bounds pruned at load and enforced on every input row.
+    pub(crate) feature_bounds: Vec<crate::config::FeatureBound>,
     /// The parsed nodes, for introspection and the full walk.
     #[cfg(any(test, feature = "research"))]
     pub(crate) nodes: Vec<Node>,

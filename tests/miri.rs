@@ -100,11 +100,19 @@ fn check_with(name: &str, sizes: &[usize], wide: bool, all_varying: bool, packed
     let n = data.len() / nf;
     let mut full = vec![f64::NAN; n];
     forest.predict_full_walk(&data, &mut full);
+    let offs = offsets(sizes);
+    let mut pred = forest.predictor();
     let mut out = vec![f64::NAN; n];
-    forest
-        .predictor()
-        .predict_groups(&data, &offsets(sizes), &mut out);
+    pred.predict_groups(&data, &offs, &mut out);
     same(&out, &full, &format!("{name} sizes {sizes:?}"));
+    let mut ranged = vec![f64::NAN; n];
+    for w in offs.windows(2) {
+        let (lo, hi) = (w[0], w[1]);
+        let mut grp = pred.group(&data[lo * nf..hi * nf]);
+        grp.predict_range(..1, &mut ranged[lo..=lo]);
+        grp.predict_range(1.., &mut ranged[lo + 1..hi]);
+    }
+    same(&ranged, &full, &format!("{name} ranged sizes {sizes:?}"));
 }
 
 #[test]

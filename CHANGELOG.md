@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Prediction
+
+- `Predictor::group` (and `ResearchPredictor::group`) binds one row-major group and
+  evaluates arbitrary row sub-ranges (`Group::predict_range`) while computing the
+  group's constant feature bins and constant tree-prefix starts once. Because leaf
+  values accumulate in exact fixed-point, any partition of a group produces bit-for-bit
+  identical outputs to `Predictor::predict_group`. On an Intel Xeon Platinum 8581C
+  (`ALL_CORE_MAX`, SMT off), reusing constant setup across a `0..1` probe followed by
+  `1..64` trims miss overhead on `experiments/layout-file`'s 800-tree public numeric
+  model from +13.0% to +10.5% (saving 2.1 to 2.5 µs per miss) and on its public
+  categorical model from +18.1% to +16.9%.
+
+### Loading and layout files
+
+- `Forest::load_calibrated`, `from_bytes_calibrated` and `from_reader_calibrated` take
+  `Calibration::new(&rows)`, a row-major sample of serving inputs, and place each
+  visited split's more-frequented child immediately after its parent (breaking ties by
+  training weights) while keeping every output bit-for-bit identical.
+- `Forest::load_pruned`, `from_bytes_pruned` and `from_reader_pruned` take declared
+  numeric `FeatureBound`s (and optional `Calibration`) to fold unreachable numeric
+  branches and collapse bit-identical sibling leaves before ordering surviving splits.
+  `Predictor` enforces `Forest::feature_bounds` on every input row in both debug and
+  release builds. Under `layout-file`, pruned forests write a `v2+bounds` layout file
+  that records and validates their `FeatureBound`s across `load_layout` and
+  `map_layout`, while unpruned forests continue writing `v2` unchanged; `convert` gains
+  `--calibration` and repeatable `--bound` flags and checks saved layouts against an
+  unpruned, uncalibrated reference forest. On the 800-tree public categorical model
+  with one varying feature bounded to `[1.5, +inf]`, `load_pruned` with calibration
+  shrinks the node pool from 3.09 to 2.66 MiB and predicts groups of 64 rows on an
+  Intel Xeon Platinum 8581C in 52.2 µs against 55.6 µs in the default build (1.07x;
+  50.9 µs against 54.8 µs, 1.08x, with `-C target-cpu=native`).
+- Under `research`, `Forest::fallthrough_counts` reports constant- and varying-split
+  sequential fall-through counts on a row sample.
+
 ## 3.4.0
 
 3.4.0 loads LightGBM text in less memory and time, loads a layout file in every

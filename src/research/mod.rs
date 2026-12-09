@@ -34,8 +34,8 @@ mod predictor;
 mod reference;
 
 pub use ablation::{Ablation, LoadAblation};
-pub use introspect::LayoutStats;
-pub use predictor::{ResearchPredictor, Stages};
+pub use introspect::{FallthroughCounts, LayoutStats};
+pub use predictor::{ResearchGroup, ResearchPredictor, Stages};
 
 pub use crate::model::{Node, ThresholdType, Tree};
 pub use crate::predict::{COUNTERS_VERSION, Phases, WorkCounters, sigmoid};

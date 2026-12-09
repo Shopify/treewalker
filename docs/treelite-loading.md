@@ -55,6 +55,14 @@ fn load(bytes: &[u8]) -> Result<Forest, LoadError> {
 
 `Forest::from_reader` accepts any `std::io::Read` with the same remaining
 arguments, and `Forest::load_with` takes `LoadOptions` with the two paths.
+`Forest::load_calibrated`, `from_bytes_calibrated` and `from_reader_calibrated`
+additionally take `Calibration::new(&rows)`, a row-major sample of serving
+inputs used to order each split's fall-through child by empirical visit counts
+(breaking ties by training weights), without changing predictions. When numeric
+features have known serving ranges, `Forest::load_pruned`, `from_bytes_pruned`
+and `from_reader_pruned` take `&[FeatureBound]` (and optional `Calibration`) to
+prune unreachable branches before ordering surviving splits; `Predictor`
+enforces declared bounds on every input row in both debug and release builds.
 Path-based loading recognizes exactly `.bin`, `.json` and `.txt`; other extensions
 return an error pointing to explicit format selection.
 
@@ -231,8 +239,11 @@ builds their row masks, and rows that arrive in order take the sort one pass.
 A `Predictor` takes row-major input with `n_features` values per row and writes
 one output per row. `predict_group` predicts one group, `predict_groups` the
 groups between consecutive offsets (starting at 0, ending at the row count,
-strictly increasing), and `predict_fixed` consecutive groups of one width, the
-last of which may be shorter. Every group has at most `max_group_width` rows;
+strictly increasing), `predict_fixed` consecutive groups of one width, the last
+of which may be shorter, and `predictor.group(&rows)` binds one group so
+`Group::predict_range` can predict row ranges incrementally while computing
+constant feature bins and shared prefix starts at most once. Every group has at
+most `max_group_width` rows;
 empty input is a no-op. A call whose input length is not a multiple of
 `n_features`, whose output length differs from the row count, or whose grouping
 is invalid panics before writing any output. A bad model or data input gives an error; a

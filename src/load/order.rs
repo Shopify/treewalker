@@ -117,9 +117,13 @@ impl Paths for HeavyPaths<'_> {
 /// would hold them: each list where a node first names it. Listed splits' values
 /// take the new offsets, and each tree the start of its lists. Returns the pool and
 /// the starts by ordered tree. Trees in input order keep the decoded pool.
-pub(crate) fn repack_categories(decoded: &mut Decoded, order: &[u32]) -> (Vec<u32>, Vec<u32>) {
+pub(crate) fn repack_categories(
+    decoded: &mut Decoded,
+    order: &[u32],
+    pruned: bool,
+) -> (Vec<u32>, Vec<u32>) {
     let identity = order.iter().enumerate().all(|(i, &t)| t as usize == i);
-    if identity {
+    if identity && !pruned {
         let starts = decoded.trees.iter().map(|t| t.category_start).collect();
         return (std::mem::take(&mut decoded.categories), starts);
     }

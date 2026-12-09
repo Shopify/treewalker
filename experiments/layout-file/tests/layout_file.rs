@@ -1,7 +1,10 @@
 //! Layout files are tested only with public repository fixtures.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use treewalker_gbdt::{Forest, LoadError, LoadOptions, ModelFormat, WalkerConfig};
+use treewalker_gbdt::{
+    Calibration, FeatureBound, Forest, LoadError, LoadOptions, ModelFormat, WalkerConfig,
+};
 #[path = "../../../tests/common/json.rs"]
 mod json;
 
@@ -81,6 +84,81 @@ fn native_lightgbm_text_round_trips_layout_file() {
         let mapped = unsafe { Forest::map_layout(&file.0).unwrap() };
         mapped.predictor().predict_group(&rows, &mut actual);
         assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+    }
+
+    let calibrated = Forest::from_bytes_calibrated(
+        include_bytes!("../../../tests/fixtures/import/lightgbm/category_words.txt"),
+        ModelFormat::LightGbmText,
+        WalkerConfig::builder(2)
+            .max_group_width(4)
+            .all_varying()
+            .build()
+            .unwrap(),
+        Calibration::new(&rows),
+        &LoadOptions::default(),
+    )
+    .unwrap();
+    let cal_file = File::new();
+    calibrated.save_layout(&cal_file.0).unwrap();
+    let cal_loaded = Forest::load_layout(&cal_file.0).unwrap();
+    assert!(cal_loaded.feature_bounds().is_empty());
+    cal_loaded.predictor().predict_group(&rows, &mut actual);
+    assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+
+    // Pruned + calibrated numeric model saves a smaller v2+bounds layout file, preserves its
+    // feature_bounds across both load_layout and map_layout, enforces them in release,
+    // and matches the unpruned model bit for bit on in-bound inputs.
+    let sig = include_bytes!("../../../tests/fixtures/import/sigmoid_f64.bin");
+    let unpruned_sig = load(sig);
+    let f0_bound = [FeatureBound::non_nan(0, 1.5, f64::INFINITY).unwrap()];
+    let live = [1.5, 0.25, 2.5, 0.25, 3.5, 0.25, 4.5, 0.25];
+    let pruned_sig = Forest::from_bytes_pruned(
+        sig,
+        ModelFormat::TreeliteBinaryV4,
+        WalkerConfig::builder(2)
+            .max_group_width(128)
+            .varying([0])
+            .build()
+            .unwrap(),
+        &f0_bound,
+        Some(Calibration::new(&live)),
+        &LoadOptions::default(),
+    )
+    .unwrap();
+    let (u_file, p_file) = (File::new(), File::new());
+    unpruned_sig.save_layout(&u_file.0).unwrap();
+    pruned_sig.save_layout(&p_file.0).unwrap();
+    let u_bytes = std::fs::read(&u_file.0).unwrap();
+    let p_bytes = std::fs::read(&p_file.0).unwrap();
+    assert!(u_bytes.starts_with(b"TWLAYOUT\0v2\0"));
+    assert!(p_bytes.starts_with(b"TWLAYOUT\0v2+bounds\0"));
+    assert!(p_bytes.len() < u_bytes.len());
+
+    let mut readers = vec![Forest::load_layout(&p_file.0).unwrap()];
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    readers.push(unsafe { Forest::map_layout(&p_file.0).unwrap() });
+    for reader in &readers {
+        assert_eq!(reader.feature_bounds(), &f0_bound);
+        let (mut want_live, mut got_live) = ([0.0; 4], [0.0; 4]);
+        unpruned_sig
+            .predictor()
+            .predict_group(&live, &mut want_live);
+        reader.predictor().predict_group(&live, &mut got_live);
+        assert_eq!(want_live.map(f64::to_bits), got_live.map(f64::to_bits));
+
+        // Out-of-bound inputs panic in release even after loading from .twl!
+        let mut out_bad = [f64::NAN; 1];
+        let bad = [0.5, 0.25];
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            reader.predictor().predict_group(&bad, &mut out_bad);
+        }))
+        .unwrap_err();
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(msg.contains("violates declared bound"), "{msg}");
+        assert!(out_bad[0].is_nan());
     }
 }
 
@@ -812,4 +890,56 @@ fn rechecksummed_body_corruption_is_rejected_by_production_readers() {
         std::str::from_utf8(&bytes[build..build + 16]).unwrap(),
         source_build_id()
     );
+
+    // Rechecksummed v2+bounds corruption: empty bounds, out-of-range feature, NaN,
+    // min > max, and unsorted/duplicate feature indices are all rejected.
+    let fb = [
+        FeatureBound::non_nan(0, -1.0, 1.0).unwrap(),
+        FeatureBound::non_nan(1, -2.0, 2.0).unwrap(),
+    ];
+    let pruned_model = json::regressor(
+        false,
+        2,
+        &[json::stump(
+            r#""node_type": "numerical_test_node", "comparison_op": "<=", "threshold": 0.5"#,
+            true,
+            (3, 1),
+        )],
+    );
+    let pruned = Forest::from_bytes_pruned(
+        pruned_model.as_bytes(),
+        ModelFormat::TreeliteJson,
+        WalkerConfig::builder(2)
+            .max_group_width(4)
+            .all_varying()
+            .build()
+            .unwrap(),
+        &fb,
+        None,
+        &LoadOptions::default(),
+    )
+    .unwrap();
+    pruned.save_layout(&path.0).unwrap();
+    let p_bytes = std::fs::read(&path.0).unwrap();
+    let p_footer = p_bytes.len() - 8;
+    // Two FeatureBounds take 2 * 25 = 50 bytes right before the 8-byte checksum,
+    // preceded by their 16-byte aligned length header.
+    let fb_data = p_footer - 50;
+    let fb_len_aligned = fb_data - 16;
+    let mut empty_v2b = p_bytes[..fb_len_aligned].to_vec();
+    empty_v2b.extend_from_slice(&0u64.to_ne_bytes());
+    empty_v2b.extend_from_slice(&[0u8; 8]);
+    empty_v2b.extend_from_slice(&[0u8; 8]); // placeholder checksum
+    reject_rechecksummed(&path, empty_v2b);
+
+    for (offset, bad_bytes) in [
+        (fb_data, 2u64.to_ne_bytes().to_vec()), // feature 2 >= n_features 2
+        (fb_data + 8, f64::NAN.to_ne_bytes().to_vec()), // NaN min
+        (fb_data + 8, 5.0f64.to_ne_bytes().to_vec()), // min 5.0 > max 1.0
+        (fb_data + 25, 0u64.to_ne_bytes().to_vec()), // duplicate / unsorted feature 0 after 0
+    ] {
+        let mut corrupt = p_bytes.clone();
+        corrupt[offset..offset + bad_bytes.len()].copy_from_slice(&bad_bytes);
+        reject_rechecksummed(&path, corrupt);
+    }
 }

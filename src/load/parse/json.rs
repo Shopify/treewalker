@@ -98,7 +98,7 @@ pub(super) fn parse(
     reader: impl Read,
     config: &WalkerConfig,
     options: &LoadOptions,
-    choices: &Choices,
+    choices: &Choices<'_>,
 ) -> Result<ParsedModel, LoadError> {
     let mut bytes = validation::document(reader, options.max_json_bytes, "JSON input")?;
     validation::validate_json_depth(&bytes, options.max_json_nesting)?;
@@ -161,13 +161,16 @@ pub(super) fn parse(
         .iter()
         .map(|tree| array(tree, "nodes").ok().map(|nodes| nodes.len()))
         .try_fold(0usize, |total, n| total.checked_add(n?));
-    let mut decoded = Decoded::new(nodes)?;
+    let sorted_bounds = choices.validate_specialization(config)?;
+    let mut decoded = Decoded::new(nodes.filter(|_| sorted_bounds.is_empty()))?;
     let mut intern = super::tree::ListIntern::default();
     let mut ctx = ParseContext {
         decoded: &mut decoded,
         list_intern: choices.bitset_intern.then_some(&mut intern),
         config,
         threshold_type,
+        calibration: choices.calibration,
+        bounds: sorted_bounds,
         list: Vec::new(),
     };
     let mut scratch = OrderScratch::default();

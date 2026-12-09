@@ -20,7 +20,7 @@ use common::model::{self, Feature, Model, Precision, Settings};
 use common::rng::{Rng, mix};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use treewalker_gbdt::research::{Ablation, LoadAblation};
-use treewalker_gbdt::{Forest, LoadOptions, ModelFormat};
+use treewalker_gbdt::{Calibration, FeatureBound, Forest, LoadOptions, ModelFormat};
 
 const DEFAULT_SEED: u64 = 0x7EE5_A1C3_2026_1008;
 
@@ -203,12 +203,26 @@ fn check(profile: &Profile, case: usize, seed: u64, coverage: &mut Coverage) {
     let i128_sums = forest.layout_stats().wide_limbs == 0;
     let mut predictor = forest.predictor();
     let mut out = vec![f64::NAN; n_rows];
+    let mut ranged = vec![f64::NAN; n_rows];
     let mut start = 0;
     for g in &groups {
         let rows = g.len() / model.n_features;
         predictor.predict_group(g, &mut out[start..start + rows]);
+        predict_in_ranges(
+            &mut rng,
+            &mut predictor,
+            g,
+            &mut ranged[start..start + rows],
+        );
         start += rows;
     }
+    same(
+        &ranged,
+        &full,
+        "Group::predict_range against the full walk",
+        &data,
+        &model,
+    );
     let offsets = offsets(&sizes);
     let mut batch = vec![f64::NAN; n_rows];
     forest
@@ -264,6 +278,34 @@ fn check(profile: &Profile, case: usize, seed: u64, coverage: &mut Coverage) {
     );
     // Every categorical feature's rank fields packed: the walks that shift, on a
     // group at a time and on the batch.
+    // Profile-guided child ordering and tight domain-bound pruning over the generated
+    // rows preserve every row's exact prediction (both F64 and F32).
+    if rng.chance(0.5) {
+        let sample_rows = n_rows.min(16);
+        let derived_bounds = derive_bounds(&data, model.n_features, &mut rng);
+        let cal = Calibration::new(&data[..sample_rows * model.n_features]);
+        let pruned_forest = Forest::from_bytes_pruned(
+            &bytes,
+            format,
+            config.clone(),
+            &derived_bounds,
+            Some(cal),
+            &LoadOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("load pruned: {e}; {}", describe(&model)));
+        assert!(pruned_forest.nodes().len() <= forest.nodes().len());
+        let mut cal_out = vec![f64::NAN; n_rows];
+        pruned_forest
+            .predictor()
+            .predict_groups(&data, &offsets, &mut cal_out);
+        same(
+            &cal_out,
+            &full,
+            "pruned+calibrated forest against the unpruned full walk",
+            &data,
+            &model,
+        );
+    }
     let packing = LoadAblation {
         pack: Some(true),
         ..ablation
@@ -274,16 +316,30 @@ fn check(profile: &Profile, case: usize, seed: u64, coverage: &mut Coverage) {
     let packed = forest_packed.layout_stats().packed;
     if packed {
         let mut predictor = forest_packed.predictor();
+        ranged.fill(f64::NAN);
         let mut start = 0;
         for g in &groups {
             let rows = g.len() / model.n_features;
             predictor.predict_group(g, &mut out[start..start + rows]);
+            predict_in_ranges(
+                &mut rng,
+                &mut predictor,
+                g,
+                &mut ranged[start..start + rows],
+            );
             start += rows;
         }
         same(
             &out,
             &full,
             "predict_group packed against the full walk",
+            &data,
+            &model,
+        );
+        same(
+            &ranged,
+            &full,
+            "Group::predict_range packed against the full walk",
             &data,
             &model,
         );
@@ -323,6 +379,58 @@ fn check(profile: &Profile, case: usize, seed: u64, coverage: &mut Coverage) {
     coverage.chained += usize::from(stats.chain_sets > stats.chain_slots);
     coverage.long_chains += usize::from(stats.chain_sets >= 5 * stats.chains.max(1));
     coverage.packed += usize::from(packed);
+}
+
+/// Predict one group's rows through [`treewalker_gbdt::Group::predict_range`] in a
+/// random cut and order: row `0..1` then the rest, or three slices visited out of order.
+fn predict_in_ranges(
+    rng: &mut Rng,
+    predictor: &mut treewalker_gbdt::Predictor,
+    rows: &[f64],
+    out: &mut [f64],
+) {
+    let mut g = predictor.group(rows);
+    let n = g.len();
+    if rng.chance(0.5) {
+        g.predict_range(..1, &mut out[..1]);
+        g.predict_range(1.., &mut out[1..]);
+    } else {
+        let a = rng.below(n + 1);
+        let b = a + rng.below(n - a + 1);
+        g.predict_range(b..n, &mut out[b..n]);
+        g.predict_range(0..a, &mut out[0..a]);
+        g.predict_range(a..b, &mut out[a..b]);
+    }
+}
+
+/// Derive sound [`FeatureBound`]s covering every row in `data` for up to 4 randomly
+/// chosen features, exercising both `allow_nan = false` and `allow_nan = true`.
+fn derive_bounds(data: &[f64], nf: usize, rng: &mut Rng) -> Vec<FeatureBound> {
+    let mut bounds = Vec::new();
+    let count = rng.below(4).min(nf);
+    for step in 0..count {
+        let f = (rng.below(nf) + step) % nf;
+        if bounds.iter().any(|b: &FeatureBound| b.feature() == f) {
+            continue;
+        }
+        let (mut lo, mut hi, mut has_nan, mut has_num) =
+            (f64::INFINITY, f64::NEG_INFINITY, false, false);
+        for row in data.chunks_exact(nf) {
+            let v = row[f];
+            if v.is_nan() {
+                has_nan = true;
+            } else {
+                has_num = true;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if !has_num {
+            (lo, hi) = (0.0, 0.0);
+        }
+        bounds.push(FeatureBound::non_nan(f, lo, hi).unwrap().with_nan(has_nan));
+    }
+    bounds
 }
 
 /// Panic at the first row whose bits differ.

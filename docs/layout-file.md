@@ -12,7 +12,14 @@ the source model. No parsed research nodes or category lists are stored.
 `Forest::save_layout(path)` includes the grouping configuration. Use `.twl` for
 layout files. Writes are buffered and flushed, not fsynced or atomically published.
 Write a new file and rename it into place; do not overwrite files used by mapped
-readers.
+readers. A forest loaded with `Calibration` (`Forest::load_calibrated`,
+`from_bytes_calibrated` or `from_reader_calibrated`) saves its calibrated node
+order, prefix groups and categorical chains into a `v2` layout file with no
+format change. A forest pruned with `FeatureBound`s (`Forest::load_pruned`,
+`from_bytes_pruned` or `from_reader_pruned`) writes a `v2+bounds` layout file
+that records and validates its `FeatureBound`s (older `v2`-only readers report
+`LoadError::LayoutMismatch`) so `load_layout` and `map_layout` enforce them at
+prediction time, while continuing to load unpruned `v2` layout files.
 
 `Forest::load_layout(path)` streams into owned vectors and validates before
 returning. I/O failures use `LoadError::Io`. A file of another schema version or
@@ -100,7 +107,7 @@ then loads the file rather than decoding the model and building its layout. The
 
 ```text
 cargo run --release --manifest-path experiments/layout-file/Cargo.toml \
-    --example convert -- MODEL CONFIG LAYOUT.twl
+    --example convert -- MODEL CONFIG LAYOUT.twl [--calibration ROWS.f64] [--bound FEAT:MIN:MAX[:nan]]...
 ```
 
 It loads the model with its grouping configuration, saves the forest's layout to a

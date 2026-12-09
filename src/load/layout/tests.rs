@@ -12,7 +12,7 @@ use crate::rng::Rng;
 use crate::rules::Prefix;
 use crate::{LoadOptions, ModelFormat};
 
-fn choices(rng: &mut Rng) -> Choices {
+fn choices(rng: &mut Rng) -> Choices<'static> {
     Choices {
         tree_ordering: !rng.chance(0.2),
         bitset_intern: !rng.chance(0.2),
@@ -24,6 +24,8 @@ fn choices(rng: &mut Rng) -> Choices {
         ]),
         predicate_dedup: !rng.chance(0.2),
         pack: *rng.pick_mod(&[Some(true), None, Some(false)]),
+        calibration: None,
+        bounds: &[],
     }
 }
 

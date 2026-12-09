@@ -267,9 +267,15 @@ fn main() -> Result<(), LoadError> {
 }
 ```
 
-`predict_group` predicts one group and `predict_fixed` consecutive groups of one
-width. `Forest::from_reader` and `from_bytes` accept an explicit `ModelFormat`
-and a `WalkerConfig`; build one in code with
+`predict_group` predicts one group, `predict_fixed` consecutive groups of one
+width, and `predictor.group(&rows)` binds one group so `predict_range` can
+evaluate sub-ranges while computing constant bins and shared prefix starts once.
+`Forest::from_reader` and `from_bytes` accept an explicit `ModelFormat`
+and a `WalkerConfig` (`load_calibrated` / `from_bytes_calibrated` / `from_reader_calibrated` also
+take a `Calibration` sample of serving rows to order each split's fall-through
+child by live visit frequency, and `load_pruned` / `from_bytes_pruned` /
+`from_reader_pruned` fold branches outside declared `FeatureBound`s); build a
+configuration in code with
 `WalkerConfig::builder(n_features).max_group_width(w).varying([..]).build()?`.
 The builder requires the varying features, so a forgotten list is an error
 rather than every feature silently treated as constant.
@@ -308,12 +314,15 @@ uses to measure the kernel. Serving needs none of it.
   `prefix_depth` (every run of trees sharing that many constant splits, instead of
   the rule's groups; 0 for none) and `pack` (`Some(true)` or `Some(false)` to pack
   the categorical chains' rank fields or not, instead of the packing rule).
-- `predict_group` and `predict_groups` are the timed build; `predict_group_counted`
-  returns `WorkCounters` (`COUNTERS_VERSION` 7: groups, single rows, bins, precompute,
+- `predict_group`, `predict_groups` and `group`'s `predict_range` are the timed
+  build; `predict_group_counted` and `predict_range_counted` return `WorkCounters`
+  (`COUNTERS_VERSION` 7: groups, single rows, bins, precompute,
   event scans, prefix and walk steps, lane slots, passes, events, splits, runs and
   arena slots; `fields()` lists them) and adds its phase times to `take_phases()`
   (`Phases`: bins, precompute, prefix, walk, resolve, leaf pass and finish).
 - `predict_group_stages` keeps each row's `tree_sum`, `raw_margin` and `output`.
+- `forest.fallthrough_counts(&rows)` counts sequential `idx + 1` fall-through steps
+  against out-of-line skips across constant and varying splits.
 - `forest.layout_stats()` gives what the kernel's rules chose for the model on this
   machine and their inputs, and the size of its layout: the lanes per walk and the
   registers they were counted from, the cache sizes and their source, the chunk

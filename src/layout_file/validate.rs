@@ -47,6 +47,18 @@ pub(crate) fn partition(
 /// Check `m`, decoded without its mask plan, and build that plan.
 pub(crate) fn model(m: &Model) -> io::Result<MaskPlan> {
     m.config.validate_layout()?;
+    for fb in &m.feature_bounds {
+        check(
+            fb.feature < m.config.n_features()
+                && !fb.min.is_nan()
+                && !fb.max.is_nan()
+                && fb.min <= fb.max,
+            "feature bound domain",
+        )?;
+    }
+    for pair in m.feature_bounds.windows(2) {
+        check(pair[0].feature < pair[1].feature, "feature bound ordering")?;
+    }
     check(
         m.output.base_score.is_finite() && m.output.divisor.is_finite() && m.output.divisor > 0.0,
         "output scale",

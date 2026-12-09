@@ -30,6 +30,19 @@ impl Forest {
             out.len(),
             rows.len() / nf
         );
+        for (r, row) in rows.chunks_exact(nf).enumerate() {
+            for b in &self.model.feature_bounds {
+                let v = row[b.feature()];
+                assert!(
+                    b.accepts(v),
+                    "feature {} value {v} in row {r} violates declared bound [{}, {}] (allow_nan = {})",
+                    b.feature(),
+                    b.min(),
+                    b.max(),
+                    b.allow_nan()
+                );
+            }
+        }
         self.model.full_walk(rows, out);
     }
 

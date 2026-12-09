@@ -265,6 +265,15 @@ fields!(
     12
 );
 fields!(
+    crate::config::FeatureBound {
+        feature,
+        min,
+        max,
+        allow_nan
+    },
+    25
+);
+fields!(
     PrefixGroup {
         node_base,
         depth,
@@ -391,6 +400,7 @@ impl Codec for Model {
                 pool_latency: std::sync::OnceLock::new(),
             }),
             bounds: Codec::get(r)?,
+            feature_bounds: Vec::new(),
             #[cfg(any(test, feature = "research"))]
             nodes: Vec::new(),
         })

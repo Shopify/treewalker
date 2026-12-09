@@ -54,15 +54,17 @@ impl Forest {
         parsed: parse::ParsedModel,
         config: WalkerConfig,
         options: &LoadOptions,
-        choices: &Choices,
+        choices: &Choices<'_>,
     ) -> Result<Self, LoadError> {
         let parse::ParsedModel {
             mut decoded,
             threshold_type,
             output,
         } = parsed;
+        let sorted_bounds = choices.validate_specialization(&config)?;
         let order = order::tree_order(&decoded, choices.tree_ordering);
-        let (categories, category_starts) = order::repack_categories(&mut decoded, &order);
+        let (categories, category_starts) =
+            order::repack_categories(&mut decoded, &order, !sorted_bounds.is_empty());
         let (varying_predicates, predicate_ids) =
             predicates::varying_predicates(&decoded, &order, choices.predicate_dedup)?;
         let feature_ranges = predicates::build_feature_ranges(&varying_predicates);
@@ -161,6 +163,7 @@ impl Forest {
                     pool_latency: std::sync::OnceLock::new(),
                 }),
                 bounds,
+                feature_bounds: sorted_bounds,
                 #[cfg(any(test, feature = "research"))]
                 nodes,
             }),

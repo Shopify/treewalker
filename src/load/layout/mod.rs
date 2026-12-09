@@ -727,6 +727,48 @@ impl BinMap {
         bins[DUMMY_SLOT] = u32::MAX;
     }
 
+    /// Fill only the varying features' slots in `bins` from `row`, for a single-row
+    /// range of a group whose constant features are already in `bins`.
+    ///
+    /// Kept separate from [`Self::fill_with`] rather than sharing a slice helper:
+    /// factoring [`Self::fill_with`]'s loop perturbed post-LTO basic-block layout in
+    /// the existing `predict_group` kernels (`asm_identity.py`).
+    #[inline]
+    pub(crate) fn fill_varying<const F32: bool>(&self, row: &[f64], bins: &mut [u32]) {
+        debug_assert_eq!(F32, self.f32);
+        assert!(row.len() >= self.n_features && bins.len() >= self.n_slots + self.n_categorical);
+        for b in &self.varying {
+            let x = row[b.feature];
+            let thresholds = &self.thresholds[b.thresholds.clone()];
+            if !thresholds.is_empty() {
+                let (left, right) = if x.is_nan() {
+                    (0, thresholds.len() as u32)
+                } else {
+                    let bin = count_below::<F32>(thresholds, x) as u32;
+                    (bin, bin)
+                };
+                let s = b.slot;
+                bins[s] = left;
+                bins[s + 1] = right;
+                bins[s + 2] = u32::MAX - left;
+                bins[s + 3] = u32::MAX - right;
+            }
+            if let Some(c) = b.categories {
+                let code = c.codes.code::<F32>(&self.books, x);
+                let held = self.n_slots + c.held;
+                if code == bins[held] {
+                    continue;
+                }
+                match &self.exception_slots {
+                    ExceptionSlots::Narrow(slots) => self.fill_category(slots, c, code, bins),
+                    ExceptionSlots::Wide(slots) => self.fill_category(slots, c, code, bins),
+                }
+                bins[held] = code;
+            }
+        }
+        bins[DUMMY_SLOT] = u32::MAX;
+    }
+
     /// Restore and apply with the model's slot width chosen outside both loops.
     #[inline]
     fn fill_category<S: Copy + Into<u32>>(
