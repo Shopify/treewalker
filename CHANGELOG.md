@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 3.5.0
+
+3.5.0 adds incremental sub-range prediction within one group (`Predictor::group`),
+profile-guided child ordering from serving inputs (`Forest::load_calibrated`), and
+load-time dead-branch pruning from declared numeric feature bounds
+(`Forest::load_pruned`). Existing calls and `v2` layout files are unchanged; pruned
+forests write `v2+bounds` layout files and enforce their bounds at prediction time.
 
 ### Prediction
 
