@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.5.1
+
+3.5.1 updates `Cargo.lock` (shipped in the packaged `.crate` archive) off yanked
+`serde` / `serde_core` / `serde_derive` 1.0.229 to 1.0.230 (and `pin-project-lite`
+0.2.17 to 0.2.19 in the workspace lockfile), and excludes `.DS_Store` from `include`.
+Library code, layout files and outputs are unchanged.
+
 ## 3.5.0
 
 3.5.0 adds incremental sub-range prediction within one group (`Predictor::group`),
