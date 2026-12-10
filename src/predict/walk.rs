@@ -337,17 +337,26 @@ impl Steps {
 )]
 #[inline(always)]
 pub(super) fn prefetch(p: *const u8) {
-    // Miri does not run inline assembly; there the prefetch is a no-op.
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // Miri and Kani do not run inline assembly; Kani checks that the prefetched
+    // address is a readable byte of the node pool.
+    #[cfg(all(target_arch = "aarch64", not(any(miri, kani))))]
     // SAFETY: a prefetch never faults and has no architectural effect.
     unsafe {
         std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, preserves_flags, readonly));
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
     // SAFETY: as above.
     unsafe {
         std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p.cast());
     }
-    #[cfg(any(miri, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    #[cfg(kani)]
+    // SAFETY: every prefetched item in `walk` holds a valid node link of `p.nodes`.
+    unsafe {
+        let _ = *p;
+    }
+    #[cfg(all(
+        not(kani),
+        any(miri, not(any(target_arch = "aarch64", target_arch = "x86_64")))
+    ))]
     let _ = p;
 }

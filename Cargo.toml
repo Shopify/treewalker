@@ -16,6 +16,7 @@ simd-json = { version = "0.18", features = ["serde_impl"] }
 
 [workspace.lints.rust]
 unsafe_code = "allow"              # required for prefetch intrinsics + unchecked hot path
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

@@ -197,6 +197,17 @@ RUSTFLAGS= cargo +nightly miri test --target riscv64gc-unknown-linux-gnu --lib -
 RUSTFLAGS= cargo +nightly miri test --target riscv64gc-unknown-linux-gnu --test miri
 ```
 
+[Kani](https://model-checking.github.io/kani/) checks symbolic and bounded-exhaustiveness
+harnesses (`src/proofs.rs`, `src/predict/proofs.rs`, `src/predict/mask/proofs.rs`) across
+1,024-bit vector mask operations (including AArch64 NEON, which Miri skips), in-place
+`rows::split` aliasing and run difference arrays, IEEE-754 float-key ordering and sweep
+bounds, `walk::walk` pointer and prefetch bounds, `Handle`/`Slot` arena budgets, exact
+fixed/wide accumulators, and `layout-file` decoder/validator guards:
+
+```bash
+cargo kani --lib --features layout-file --output-format=terse -j 8
+```
+
 The walk's lane count comes from a model of its step (`src/rules/lanes.rs`): on AArch64
 the most lanes that fit the registers, on x86-64 the fewest that reach the issue bound,
 whose lanes beyond the registers spill. `experiments/scripts/walk_spills.py` builds

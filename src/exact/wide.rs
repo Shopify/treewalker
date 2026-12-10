@@ -72,7 +72,7 @@ impl Wide {
         Self::spanning(min_exp, max_top, n_trees)
     }
 
-    pub(super) const fn spanning(min_exp: i32, max_top: i32, n_trees: usize) -> Self {
+    pub(crate) const fn spanning(min_exp: i32, max_top: i32, n_trees: usize) -> Self {
         assert!(n_trees as u64 <= MAX_TREES, "the slots' headroom");
         if min_exp == i32::MAX {
             return Self {

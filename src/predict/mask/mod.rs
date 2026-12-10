@@ -7,21 +7,25 @@
 //! The plain-word version is the reference the tests check the others against.
 
 #[cfg(target_arch = "aarch64")]
+#[cfg_attr(kani, allow(dead_code))]
 mod neon;
 mod ops;
+#[cfg(kani)]
+mod proofs;
 pub mod rows;
-#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
+#[cfg(any(test, kani, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 mod scalar;
 #[cfg(test)]
 mod tests;
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(kani, allow(dead_code))]
 mod x86;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(kani)))]
 use neon as simd;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(any(kani, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 use scalar as simd;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(kani)))]
 use x86 as simd;
 
 pub use ops::{Mask, Wide};

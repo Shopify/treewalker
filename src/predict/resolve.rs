@@ -785,7 +785,7 @@ unsafe fn list<X: Isa, C: Copy, const INLINE: bool>(
 ///
 /// As for [`list`], without the slack.
 #[inline(always)]
-unsafe fn list_scalar<C: Copy, const INLINE: bool>(
+pub(super) unsafe fn list_scalar<C: Copy, const INLINE: bool>(
     words: *const u64,
     stops: *const u32,
     items: *const Item<C>,

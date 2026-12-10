@@ -430,7 +430,7 @@ impl CategoryCodes {
 
     /// The codes of the codebook `book`, which is appended to `books` with its
     /// table if it has one.
-    fn new(books: &mut Vec<u32>, book: &[u32]) -> Result<Self, LoadError> {
+    pub(crate) fn new(books: &mut Vec<u32>, book: &[u32]) -> Result<Self, LoadError> {
         let start = crate::load::u32_extent(books.len(), book.len(), "codebooks")?;
         books.extend_from_slice(book);
         let small = if book.iter().all(|&c| c < SMALL_CATEGORIES) {

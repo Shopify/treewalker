@@ -116,6 +116,8 @@ mod load;
 mod model;
 mod predict;
 mod predictor;
+#[cfg(kani)]
+mod proofs;
 #[cfg(feature = "research")]
 pub mod research;
 mod rules;

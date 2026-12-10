@@ -134,7 +134,7 @@ fn in_row_order<R: Record>(sorted: &[R]) -> bool {
 /// which puts it above every negative value, and a negative value's bits are inverted,
 /// since a larger magnitude orders it lower.
 #[inline(always)]
-const fn key32(v: f32) -> u32 {
+pub(crate) const fn key32(v: f32) -> u32 {
     let bits = (v + 0.0).to_bits();
     bits ^ ((bits.cast_signed() >> 31).cast_unsigned() | (1 << 31))
 }
@@ -142,7 +142,7 @@ const fn key32(v: f32) -> u32 {
 /// [`key32`] at f64: `key64(a) < key64(b)` exactly when `a < b`, and the keys are equal
 /// exactly when `a == b`, for `a` and `b` not NaN, zeros made +0.0 first.
 #[inline(always)]
-const fn key64(v: f64) -> u64 {
+pub(crate) const fn key64(v: f64) -> u64 {
     let bits = (v + 0.0).to_bits();
     bits ^ ((bits.cast_signed() >> 63).cast_unsigned() | (1 << 63))
 }
@@ -152,7 +152,7 @@ const fn key64(v: f64) -> u64 {
 /// them, computed once rather than at every compare. Each threshold's bound in the same
 /// space is computed once, at load ([`sweep_bounds`]), and the merge compares the
 /// records' keys with it.
-trait Record: Copy {
+pub(crate) trait Record: Copy {
     /// The record of value `v`, not NaN, at row `r`.
     fn new(v: f64, r: u32) -> Self;
     /// Its key: its value's key, which the merge compares with the bounds, and at f32
