@@ -60,6 +60,8 @@ mod leaves;
 pub(crate) mod mask;
 mod passes;
 mod precompute;
+#[cfg(kani)]
+mod proofs;
 mod resolve;
 mod scan;
 mod scratch;

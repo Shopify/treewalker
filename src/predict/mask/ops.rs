@@ -319,11 +319,11 @@ pub(super) unsafe fn add_word_runs<S: RunSink + ?Sized>(
 )]
 #[inline(always)]
 pub(super) fn count_rows<const W: usize>(w: &[u64; W]) -> u32 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(kani)))]
     {
         simd::popcount(w)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(any(kani, not(target_arch = "aarch64")))]
     {
         w.iter().map(|x| x.count_ones()).sum()
     }
