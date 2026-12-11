@@ -22,19 +22,15 @@ pub(super) struct Walks {
 }
 
 impl Walks {
-    /// The walks of `options` with the rule's `distance` and `rate`. Forced lanes
-    /// prefetch one item ahead every round, as before the rules, unless the distance
-    /// or the rate is forced too.
+    /// The walks of `options` with the rule's `distance` and `rate`. With `ABLATE`,
+    /// explicit `options` fields override the rule's; forced lanes keep the rule's
+    /// distance and rate unless those are overridden too.
     pub(super) fn of<const ABLATE: bool>(options: Options, rule: Distance) -> Self {
         if ABLATE {
-            let forced = options.lanes.is_some();
-            let rate = usize::from(rule.rate);
             Self {
                 lanes: options.lanes,
-                distance: options
-                    .distance
-                    .unwrap_or(if forced { 1 } else { rule.items }),
-                rate: options.rate.unwrap_or(if forced { 1 } else { rate }),
+                distance: options.distance.unwrap_or(rule.items),
+                rate: options.rate.unwrap_or_else(|| usize::from(rule.rate)),
             }
         } else {
             Self {
@@ -63,11 +59,7 @@ impl Walks {
             0 => const { lanes_of(0, false, SHIFT) },
             k => k,
         };
-        let wanted = match forced {
-            Some(_) => self.distance.min(1),
-            None => self.distance,
-        };
-        let distance = pass_distance(wanted, n, lanes);
+        let distance = pass_distance(self.distance, n, lanes);
         (
             Self {
                 lanes: self.lanes,
@@ -79,23 +71,67 @@ impl Walks {
     }
 }
 
-/// Run `$call` with `K`, `D` and `R` as consts: the walk's lanes (0 for the rule's),
-/// its prefetch distance, rounded up to a compiled one, and its rate (1 without
-/// prefetch). Production, without `$ablate`, never instantiates forced lanes.
+/// Run `$call` with `K` and `D` (and `R`, for a rated walk) as consts: the walk's
+/// lanes (0 for the rule's), its prefetch distance, rounded up to a compiled one,
+/// and its rate (1 without prefetch, or for the two-const unrated form). Production,
+/// without `$ablate`, never instantiates forced lanes.
 macro_rules! walk_with {
-    (@forced $lanes:ident, $d:ident, $($l:literal)+) => {
+    (@dist_unrated $d:expr, $kk:literal) => {
+        match $d {
+            0 => go!($kk, 0),
+            1 => go!($kk, 1),
+            2 => go!($kk, 2),
+            3..=4 => go!($kk, 4),
+            5..=8 => go!($kk, 8),
+            _ => go!($kk, 16),
+        }
+    };
+    (@forced_unrated $lanes:ident, $d:ident, $($l:literal)+) => {
         match $lanes {
-            $($l => if $d == 0 { go!($l, 0, 1) } else { go!($l, 1, 1) },)+
+            $($l => walk_with!(@dist_unrated $d, $l),)+
             _ => unreachable!("lanes are checked at creation"),
         }
     };
-    (@rate $r:expr, $dd:literal) => {
+    (@rate $r:expr, $kk:literal, $dd:literal) => {
         match $r {
-            1 => go!(0, $dd, 1),
-            2 => go!(0, $dd, 2),
-            _ => go!(0, $dd, 4),
+            1 => go!($kk, $dd, 1),
+            2 => go!($kk, $dd, 2),
+            _ => go!($kk, $dd, 4),
         }
     };
+    (@dist_rated $w:ident, $kk:literal) => {
+        match $w.distance {
+            0 => go!($kk, 0, 1),
+            1 => walk_with!(@rate $w.rate, $kk, 1),
+            2 => walk_with!(@rate $w.rate, $kk, 2),
+            3..=4 => walk_with!(@rate $w.rate, $kk, 4),
+            5..=8 => walk_with!(@rate $w.rate, $kk, 8),
+            _ => walk_with!(@rate $w.rate, $kk, 16),
+        }
+    };
+    (@forced_rated $lanes:ident, $w:ident, $($l:literal)+) => {
+        match $lanes {
+            $($l => walk_with!(@dist_rated $w, $l),)+
+            _ => unreachable!("lanes are checked at creation"),
+        }
+    };
+    ($ablate:expr, $walks:expr, |$k:ident, $d:ident| $call:expr) => {{
+        macro_rules! go {
+            ($kk:literal, $dd:literal) => {{
+                const $k: usize = $kk;
+                const $d: usize = $dd;
+                $call
+            }};
+        }
+        let w: Walks = $walks;
+        let d = w.distance;
+        match if $ablate { w.lanes } else { None } {
+            None => walk_with!(@dist_unrated d, 0),
+            // Forced lanes, research only: 1 to MAX_LANES, across the compiled
+            // distances.
+            Some(lanes) => walk_with!(@forced_unrated lanes, d, 1 2 3 4 5 6 7 8 9 10 11 12),
+        }
+    }};
     ($ablate:expr, $walks:expr, |$k:ident, $d:ident, $rr:ident| $call:expr) => {{
         macro_rules! go {
             ($kk:literal, $dd:literal, $r:literal) => {{
@@ -106,16 +142,11 @@ macro_rules! walk_with {
             }};
         }
         let w: Walks = $walks;
-        match (if $ablate { w.lanes } else { None }, w.distance) {
-            (None, 0) => go!(0, 0, 1),
-            (None, 1) => walk_with!(@rate w.rate, 1),
-            (None, 2) => walk_with!(@rate w.rate, 2),
-            (None, 3..=4) => walk_with!(@rate w.rate, 4),
-            (None, 5..=8) => walk_with!(@rate w.rate, 8),
-            (None, _) => walk_with!(@rate w.rate, 16),
-            // Forced lanes, research only: 1 to MAX_LANES, without prefetch or one
-            // item ahead every round.
-            (Some(lanes), d) => walk_with!(@forced lanes, d, 1 2 3 4 5 6 7 8 9 10 11 12),
+        match if $ablate { w.lanes } else { None } {
+            None => walk_with!(@dist_rated w, 0),
+            // Forced lanes, research only: 1 to MAX_LANES, across the compiled
+            // distances and rates.
+            Some(lanes) => walk_with!(@forced_rated lanes, w, 1 2 3 4 5 6 7 8 9 10 11 12),
         }
     }};
 }
@@ -279,15 +310,14 @@ impl<M: Mask> Pass<'_, M> {
                     put(items.add(n + k), dummy.node, dummy.carry);
                 }
                 // The walk with varying stops prefetches every round
-                // (`rules::RATES`): a rate of 1 here leaves one walk per distance.
-                let walks = Walks { rate: 1, ..walks };
-                walk_with!(ABLATE, walks, |K, D, R| walk::walk_at::<
+                // (`rules::RATES`): the unrated form leaves one walk per distance.
+                walk_with!(ABLATE, walks, |K, D| walk::walk_at::<
                     X,
                     Item<C>,
                     K,
                     true,
                     D,
-                    R,
+                    1,
                     STATS,
                     SHIFT,
                 >(
@@ -373,5 +403,120 @@ unsafe fn put<C: Copy>(to: *mut Item<C>, node: u32, carry: C) {
     } else {
         // SAFETY: the caller guarantees `to`.
         unsafe { to.write(Item { node, carry }) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(items: usize, rate: u8) -> Distance {
+        Distance {
+            items,
+            rate,
+            level: 2,
+            latency: 8.0,
+        }
+    }
+
+    #[test]
+    fn forced_lanes_inherit_rule_distance_and_rate() {
+        for (items, rate) in [(0, 1), (4, 1), (8, 2), (16, 4)] {
+            let r = rule(items, rate);
+            let o = Options {
+                lanes: Some(4),
+                ..Options::default()
+            };
+            let w = Walks::of::<true>(o, r);
+            assert_eq!(w.lanes, Some(4));
+            assert_eq!(w.distance, items);
+            assert_eq!(w.rate, usize::from(rate));
+
+            // Production (ABLATE = false) ignores options.lanes and keeps rule values.
+            let prod = Walks::of::<false>(o, r);
+            assert_eq!(prod.lanes, None);
+            assert_eq!(prod.distance, items);
+            assert_eq!(prod.rate, usize::from(rate));
+        }
+
+        // Explicit overrides (including disable_restart_prefetch -> distance = Some(0)).
+        let r = rule(16, 4);
+        let disabled = Walks::of::<true>(
+            Options {
+                lanes: Some(6),
+                distance: Some(0),
+                ..Options::default()
+            },
+            r,
+        );
+        assert_eq!(
+            (disabled.lanes, disabled.distance, disabled.rate),
+            (Some(6), 0, 4)
+        );
+
+        let overridden = Walks::of::<true>(
+            Options {
+                lanes: Some(6),
+                distance: Some(8),
+                rate: Some(2),
+                ..Options::default()
+            },
+            r,
+        );
+        assert_eq!(
+            (overridden.lanes, overridden.distance, overridden.rate),
+            (Some(6), 8, 2)
+        );
+    }
+
+    #[test]
+    fn forced_lanes_for_pass_preserves_distance_above_one() {
+        for (lanes, items, rate) in [(1, 4, 1), (4, 8, 2), (8, 16, 4), (12, 16, 4)] {
+            let w = Walks::of::<true>(
+                Options {
+                    lanes: Some(lanes),
+                    ..Options::default()
+                },
+                rule(items, rate),
+            );
+            // Enough items that pass_distance does not shrink `items`: n / lanes / 2 >= items.
+            let n = 2 * lanes * items;
+            for varying in [false, true] {
+                let (pw, p) = w.for_pass::<true, false>(n, varying);
+                assert_eq!(pw.lanes, Some(lanes));
+                assert_eq!(pw.distance, items);
+                assert_eq!(pw.rate, usize::from(rate));
+                assert_eq!(p, pad(lanes, items));
+
+                let (pw_shift, p_shift) = w.for_pass::<true, true>(n, varying);
+                assert_eq!(pw_shift.distance, items);
+                assert_eq!(p_shift, pad(lanes, items));
+            }
+        }
+
+        // disable_restart_prefetch (distance = 0) stays 0 with forced lanes.
+        let zero = Walks::of::<true>(
+            Options {
+                lanes: Some(4),
+                distance: Some(0),
+                ..Options::default()
+            },
+            rule(16, 4),
+        );
+        let (pw, p) = zero.for_pass::<true, false>(1024, true);
+        assert_eq!(pw.distance, 0);
+        assert_eq!(p, pad(4, 0));
+
+        // Short passes still clamp to pass_distance(self.distance, n, lanes).
+        let w = Walks::of::<true>(
+            Options {
+                lanes: Some(4),
+                ..Options::default()
+            },
+            rule(16, 2),
+        );
+        let (short, p) = w.for_pass::<true, false>(16, false);
+        assert_eq!(short.distance, 2);
+        assert_eq!(p, pad(4, 2));
     }
 }

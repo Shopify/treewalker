@@ -48,8 +48,8 @@ pub(crate) struct Options {
     pub(crate) monotonic: bool,
     /// Drop sides without rows at varying events.
     pub(crate) unsplit: bool,
-    /// Walk every walk with this many lanes, rather than the rule's for each, and
-    /// prefetch one item ahead unless `distance` says otherwise.
+    /// Walk every walk with this many lanes, rather than the rule's for each; keeps
+    /// the rule's prefetch distance and rate unless `distance` or `rate` says otherwise.
     pub(crate) lanes: Option<usize>,
     /// Prefetch this many items ahead, rather than the rule's distance.
     pub(crate) distance: Option<usize>,

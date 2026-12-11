@@ -105,12 +105,9 @@ pub struct Facts {
     /// survival model has none: its time features are constant in training.
     pub varying_predicates: bool,
     /// The walk lanes the rules chose for the model's walks with and without
-    /// varying stops, their restart prefetch distances, and the first's rate.
+    /// varying stops.
     pub lanes: usize,
     pub lanes_constant: usize,
-    pub distance: usize,
-    pub distance_constant: usize,
-    pub rate_constant: usize,
     /// Some group is a single row.
     pub single_rows: bool,
     /// The mask widths the groups of two or more rows take ([`mask_width`]), in
@@ -144,9 +141,6 @@ impl Facts {
             varying_predicates: !forest.predicate_masks(first, true).is_empty(),
             lanes: stats.lanes,
             lanes_constant: stats.lanes_constant,
-            distance: stats.distance,
-            distance_constant: stats.distance_constant,
-            rate_constant: stats.rate_constant,
             single_rows: sizes.clone().any(|s| s == 1),
             mask_widths: {
                 let mut widths: Vec<usize> = sizes.filter(|&s| s > 1).map(mask_width).collect();
@@ -191,14 +185,9 @@ pub fn no_op(flag: &str, spec: &VariantSpec, facts: &Facts) -> Option<&'static s
     let widths = facts.widths(spec);
     if let Some((name, value)) = flag.split_once('=') {
         return match name {
-            // Forced lanes prefetch one item ahead every round.
-            "lanes"
-                if value.parse() == Ok(facts.lanes)
-                    && facts.lanes == facts.lanes_constant
-                    && (facts.distance, facts.distance_constant) == (1, 1)
-                    && facts.rate_constant == 1 =>
-            {
-                Some("the rules choose these lanes for every walk, one item ahead")
+            // Forced lanes keep the rules' prefetch distance and rate.
+            "lanes" if value.parse() == Ok(facts.lanes) && facts.lanes == facts.lanes_constant => {
+                Some("the rules choose these lanes for every walk")
             }
             _ => None,
         };

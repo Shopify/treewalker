@@ -90,9 +90,6 @@ fn facts(f: &Forest, rows: &[f64]) -> Facts {
         varying_predicates: !f.predicate_masks(rows, true).is_empty(),
         lanes: stats.lanes,
         lanes_constant: stats.lanes_constant,
-        distance: stats.distance,
-        distance_constant: stats.distance_constant,
-        rate_constant: stats.rate_constant,
         single_rows: n == 1,
         mask_widths: if n > 1 {
             vec![mask_width(n)]
@@ -249,23 +246,19 @@ fn the_kernel_flags_are_no_ops_where_the_policy_already_chose_them() {
     let lanes = format!("lanes={}", policy.lanes);
     // A single row: no masks unless its path or width dispatch is off.
     let one = facts(&f, &[0.5, 1.0]);
-    // The fixture's nodes fit L1, so the rules prefetch nothing, and forced lanes
-    // prefetch one item ahead: no lane count is a no-op.
-    assert_eq!((one.distance, one.distance_constant), (0, 0));
-    assert!(why(&one, &[&lanes]).is_none() && why(&one, &["lanes=1"]).is_none());
-    let prefetching = Facts {
-        distance: 1,
-        distance_constant: 1,
+    // Forced lanes keep the rules' prefetch distance and rate, so matching lanes
+    // for every walk is a no-op regardless of distance or rate.
+    let same_lanes = Facts {
         lanes_constant: one.lanes,
         ..one.clone()
     };
-    assert!(why(&prefetching, &[&lanes]).is_some());
-    // Forced lanes prefetch every round, so not at a rule's rate of 2.
-    let every_other = Facts {
-        rate_constant: 2,
-        ..prefetching
+    assert!(why(&same_lanes, &[&lanes]).is_some());
+    assert!(why(&same_lanes, &["lanes=1"]).is_none());
+    let split_lanes = Facts {
+        lanes_constant: one.lanes + 1,
+        ..one.clone()
     };
-    assert!(why(&every_other, &[&lanes]).is_none());
+    assert!(why(&split_lanes, &[&lanes]).is_none());
     assert!(why(&one, &["disable_width_dispatch"]).is_none());
     let narrow = Facts {
         config_width: 32,

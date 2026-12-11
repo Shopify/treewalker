@@ -792,13 +792,20 @@ fn prefetching_walks() {
             &format!("the oracle, packed {packed}"),
         );
         let longest = super::walk::MAX_DISTANCE;
-        for (distance, rate) in [(1, 1), (longest, 1), (longest, 4)] {
+        for (lanes, distance, rate) in [
+            (None, 1, 1),
+            (None, longest, 1),
+            (None, longest, 4),
+            (Some(4), longest, 4),
+        ] {
             let o = Options {
+                lanes,
                 distance: Some(distance),
                 rate: Some(rate),
                 ..Options::default()
             };
-            let what = format!("distance {distance}, rate {rate}, packed {packed}");
+            let what =
+                format!("lanes {lanes:?}, distance {distance}, rate {rate}, packed {packed}");
             same(&kernel(&c, Some(1 << 20), o), &reference, &what);
         }
     }
