@@ -602,3 +602,117 @@ fn fallthrough_counts_measure_calibrated_locality() {
     assert_eq!(after.total(), 16);
     assert_eq!(after.share(), 1.0);
 }
+
+#[test]
+fn forced_lanes_match_production_at_rule_distance_above_one() {
+    use common::model::{Model, Node, Op, Precision, Task, Tree};
+    use common::rng::Rng;
+
+    // Enough stumps to exceed any L1 cache (6,000 trees * 3 nodes * 16 B = 288 KiB),
+    // with 1-step items so the prefetch rule chooses a distance > 1.
+    let n_trees: usize = 6_000;
+    let leaf = |value| Node::Leaf {
+        value,
+        count: Some(1),
+    };
+    let trees = (0..n_trees)
+        .map(|t| {
+            let feature = usize::from(t % 5 != 0);
+            Tree {
+                nodes: vec![
+                    Node::Numeric {
+                        feature,
+                        op: Op::Le,
+                        threshold: (t % 7) as f64 - 3.0,
+                        default_left: t % 3 == 0,
+                        left: 1,
+                        right: 2,
+                        count: Some(3),
+                    },
+                    leaf((t % 11) as f64 / 8.0),
+                    leaf(-((t % 13) as f64) / 16.0),
+                ],
+            }
+        })
+        .collect();
+    let m = Model {
+        precision: Precision::F64,
+        n_features: 2,
+        trees,
+        average: false,
+        base_score: 0.0,
+        sigmoid: None,
+        task: Task::Regressor,
+    };
+    let raw = m.to_binary(&mut Rng::new(19));
+    let forest = Forest::from_bytes_ablated(
+        &raw,
+        ModelFormat::TreeliteBinaryV4,
+        config(),
+        &LoadOptions::default(),
+        &LoadAblation {
+            prefix_depth: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let stats = forest.layout_stats();
+    assert!(
+        stats.distance > 1 || stats.distance_constant > 1,
+        "expected pool ({} B) past L1 to pick distance > 1, got varying={} constant={}",
+        stats.pool_bytes,
+        stats.distance,
+        stats.distance_constant
+    );
+
+    // Groups covering single rows (constant walk) and 32/64/128-bit masked walks.
+    let sizes = [1, 2, 33, 65];
+    let mut offsets = vec![0];
+    for &s in &sizes {
+        offsets.push(offsets.last().unwrap() + s);
+    }
+    let total_rows = *offsets.last().unwrap();
+    let data: Vec<f64> = sizes
+        .iter()
+        .enumerate()
+        .flat_map(|(g, &rows)| {
+            let constant = (g % 5) as f64 - 2.0;
+            (0..rows).flat_map(move |r| [(r % 7) as f64 - 3.0, constant])
+        })
+        .collect();
+
+    let mut prod = vec![0.0; total_rows];
+    forest
+        .predictor()
+        .predict_groups(&data, &offsets, &mut prod);
+
+    for ablation in [
+        Ablation {
+            lanes: Some(1),
+            ..Default::default()
+        },
+        Ablation {
+            lanes: Some(4),
+            ..Default::default()
+        },
+        Ablation {
+            lanes: Some(8),
+            ..Default::default()
+        },
+        Ablation {
+            lanes: Some(12),
+            ..Default::default()
+        },
+        Ablation {
+            lanes: Some(4),
+            disable_restart_prefetch: true,
+            ..Default::default()
+        },
+    ] {
+        let mut got = vec![f64::NAN; total_rows];
+        forest
+            .research_predictor(ablation)
+            .predict_groups(&data, &offsets, &mut got);
+        same(&got, &prod, &format!("large pool {ablation:?}"));
+    }
+}

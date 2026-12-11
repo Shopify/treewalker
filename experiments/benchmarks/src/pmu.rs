@@ -47,10 +47,11 @@ const SOFTWARE: [EventDef; 2] = [
     },
 ];
 
-/// Intel Emerald Rapids and Granite Rapids (C4).
+/// Intel Sapphire Rapids, Emerald Rapids and Granite Rapids (C3 / C4).
 ///
-/// GCE's PMU tables give both the same codes. Raw codes are `umask << 8 | event`; reference cycles
-/// are the fixed counter behind `PERF_COUNT_HW_REF_CPU_CYCLES`.
+/// All three share the same core PMU raw event codes. Raw codes are
+/// `umask << 8 | event`; reference cycles are the fixed counter behind
+/// `PERF_COUNT_HW_REF_CPU_CYCLES`.
 pub const EMERALD_RAPIDS: [EventDef; 8] = [
     raw("cycles", "CPU_CLK_UNHALTED.THREAD_P", 0x003C),
     raw("instructions", "INST_RETIRED.ANY_P", 0x00C0),
@@ -101,9 +102,13 @@ pub const COLUMNS: [&str; 8] = [
     "task_clock_ns",
 ];
 
-/// Intel family-6 models with a mapped event table: Emerald Rapids (0xCF) and
-/// Granite Rapids (0xAD), the CPUs a C4 VM lands on.
-const INTEL_MODELS: [(u32, &str); 2] = [(0xCF, "emerald-rapids"), (0xAD, "granite-rapids")];
+/// Intel family-6 models with a mapped event table: Sapphire Rapids (0x8F),
+/// Emerald Rapids (0xCF) and Granite Rapids (0xAD).
+const INTEL_MODELS: [(u32, &str); 3] = [
+    (0x8F, "sapphire-rapids"),
+    (0xCF, "emerald-rapids"),
+    (0xAD, "granite-rapids"),
+];
 
 /// The value of a `/proc/cpuinfo` field on the first CPU.
 fn cpuinfo_field<'a>(cpuinfo: &'a str, key: &str) -> Option<&'a str> {
@@ -129,13 +134,16 @@ pub fn events_for(
             return Ok((name, &EMERALD_RAPIDS));
         }
         return Err(format!(
-            "no event table for Intel family {family:?} model {model:?} (mapped: family 6, models 0xCF, 0xAD)"
+            "no event table for Intel family {family:?} model {model:?} (mapped: family 6, models 0x8F, 0xCF, 0xAD)"
         ));
     }
     if arch == "aarch64" && cpuinfo_field(cpuinfo, "CPU part") == Some("0xd4f") {
         return Ok(("neoverse-v2", &NEOVERSE_V2));
     }
-    Err("no event table for this CPU (mapped: Emerald Rapids, Granite Rapids, Neoverse V2)".into())
+    Err(
+        "no event table for this CPU (mapped: Sapphire Rapids, Emerald Rapids, Granite Rapids, Neoverse V2)"
+            .into(),
+    )
 }
 
 /// The event table for this CPU, if it has one.
@@ -148,7 +156,7 @@ pub fn events_for_host() -> Result<(&'static str, &'static [EventDef]), String> 
 #[derive(Debug, Clone, Default)]
 pub struct Reading {
     /// One value per [`COLUMNS`] entry; `None` where the table has no such event.
-    pub values: [Option<u64>; 8],
+    pub values: [Option<u64>; COLUMNS.len()],
     pub time_enabled: u64,
     pub time_running: u64,
     /// Thread context switches from `getrusage`: voluntary, involuntary.
@@ -158,7 +166,7 @@ pub struct Reading {
 
 impl Reading {
     fn delta(&self, earlier: &Self) -> Self {
-        let mut values = [None; 8];
+        let mut values = [None; COLUMNS.len()];
         for (i, v) in values.iter_mut().enumerate() {
             *v = self.values[i]
                 .zip(earlier.values[i])
@@ -255,7 +263,7 @@ impl Pmu {
         #[cfg(all(target_os = "linux", feature = "pmu"))]
         {
             let (values, enabled, running) = self.inner.read().map_err(|e| e.to_string())?;
-            let mut out = [None; 8];
+            let mut out = [None; COLUMNS.len()];
             for (def, v) in self.events.iter().zip(values) {
                 if let Some(i) = COLUMNS.iter().position(|c| *c == def.column) {
                     out[i] = Some(v);
@@ -322,14 +330,148 @@ pub fn check() -> Result<(&'static str, Reading), String> {
     Ok((pmu.table, r))
 }
 
+/// Validated `perf_event` specification decoded from an [`EventDef`].
+#[cfg(any(test, all(target_os = "linux", feature = "pmu")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerfEvent {
+    Raw(u64),
+    Hardware(HardwareEvent),
+    Software(SoftwareEvent),
+}
+
+/// Linux `PERF_COUNT_HW_*` generic hardware events.
+#[cfg(any(test, all(target_os = "linux", feature = "pmu")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardwareEvent {
+    CpuCycles,
+    Instructions,
+    CacheReferences,
+    CacheMisses,
+    BranchInstructions,
+    BranchMisses,
+    BusCycles,
+    StalledCyclesFrontend,
+    StalledCyclesBackend,
+    RefCpuCycles,
+}
+
+/// Linux `PERF_COUNT_SW_*` generic software events.
+#[cfg(any(test, all(target_os = "linux", feature = "pmu")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoftwareEvent {
+    CpuClock,
+    TaskClock,
+    PageFaults,
+    ContextSwitches,
+    CpuMigrations,
+    PageFaultsMin,
+    PageFaultsMaj,
+    AlignmentFaults,
+    EmulationFaults,
+    Dummy,
+}
+
+#[cfg(any(test, all(target_os = "linux", feature = "pmu")))]
+impl PerfEvent {
+    fn from_def(def: EventDef) -> std::io::Result<Self> {
+        match def.kind {
+            "raw" => Ok(Self::Raw(def.code)),
+            "hardware" => Self::hardware(def.code).map(Self::Hardware).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "unknown hardware perf_event code {} for {}",
+                        def.code, def.column
+                    ),
+                )
+            }),
+            "software" => Self::software(def.code).map(Self::Software).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "unknown software perf_event code {} for {}",
+                        def.code, def.column
+                    ),
+                )
+            }),
+            other => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown perf_event kind {other:?} for {}", def.column),
+            )),
+        }
+    }
+
+    const fn hardware(code: u64) -> Option<HardwareEvent> {
+        match code {
+            0 => Some(HardwareEvent::CpuCycles),
+            1 => Some(HardwareEvent::Instructions),
+            2 => Some(HardwareEvent::CacheReferences),
+            3 => Some(HardwareEvent::CacheMisses),
+            4 => Some(HardwareEvent::BranchInstructions),
+            5 => Some(HardwareEvent::BranchMisses),
+            6 => Some(HardwareEvent::BusCycles),
+            7 => Some(HardwareEvent::StalledCyclesFrontend),
+            8 => Some(HardwareEvent::StalledCyclesBackend),
+            9 => Some(HardwareEvent::RefCpuCycles),
+            _ => None,
+        }
+    }
+
+    const fn software(code: u64) -> Option<SoftwareEvent> {
+        match code {
+            0 => Some(SoftwareEvent::CpuClock),
+            1 => Some(SoftwareEvent::TaskClock),
+            2 => Some(SoftwareEvent::PageFaults),
+            3 => Some(SoftwareEvent::ContextSwitches),
+            4 => Some(SoftwareEvent::CpuMigrations),
+            5 => Some(SoftwareEvent::PageFaultsMin),
+            6 => Some(SoftwareEvent::PageFaultsMaj),
+            7 => Some(SoftwareEvent::AlignmentFaults),
+            8 => Some(SoftwareEvent::EmulationFaults),
+            9 => Some(SoftwareEvent::Dummy),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "pmu"))]
 mod linux {
     use perf_event::events::{Hardware, Software};
     use perf_event::{Builder, Counter};
 
-    use super::EventDef;
+    use super::{EventDef, HardwareEvent, PerfEvent, SoftwareEvent};
 
     const PERF_TYPE_RAW: u32 = 4;
+
+    const fn hardware_kind(ev: HardwareEvent) -> Hardware {
+        match ev {
+            HardwareEvent::CpuCycles => Hardware::CPU_CYCLES,
+            HardwareEvent::Instructions => Hardware::INSTRUCTIONS,
+            HardwareEvent::CacheReferences => Hardware::CACHE_REFERENCES,
+            HardwareEvent::CacheMisses => Hardware::CACHE_MISSES,
+            HardwareEvent::BranchInstructions => Hardware::BRANCH_INSTRUCTIONS,
+            HardwareEvent::BranchMisses => Hardware::BRANCH_MISSES,
+            HardwareEvent::BusCycles => Hardware::BUS_CYCLES,
+            HardwareEvent::StalledCyclesFrontend => Hardware::STALLED_CYCLES_FRONTEND,
+            HardwareEvent::StalledCyclesBackend => Hardware::STALLED_CYCLES_BACKEND,
+            HardwareEvent::RefCpuCycles => Hardware::REF_CPU_CYCLES,
+        }
+    }
+
+    const fn software_kind(ev: SoftwareEvent) -> Software {
+        match ev {
+            SoftwareEvent::CpuClock => Software::CPU_CLOCK,
+            SoftwareEvent::TaskClock => Software::TASK_CLOCK,
+            SoftwareEvent::PageFaults => Software::PAGE_FAULTS,
+            SoftwareEvent::ContextSwitches => Software::CONTEXT_SWITCHES,
+            SoftwareEvent::CpuMigrations => Software::CPU_MIGRATIONS,
+            SoftwareEvent::PageFaultsMin => Software::PAGE_FAULTS_MIN,
+            SoftwareEvent::PageFaultsMaj => Software::PAGE_FAULTS_MAJ,
+            SoftwareEvent::AlignmentFaults => Software::ALIGNMENT_FAULTS,
+            SoftwareEvent::EmulationFaults => Software::EMULATION_FAULTS,
+            SoftwareEvent::Dummy => Software::DUMMY,
+        }
+    }
 
     pub struct Group {
         group: perf_event::Group,
@@ -342,17 +484,17 @@ mod linux {
             let mut counters = Vec::with_capacity(events.len());
             for def in events {
                 let builder = Builder::new().group(&mut group);
-                let mut builder = match def.kind {
-                    "hardware" => builder.kind(Hardware::REF_CPU_CYCLES),
-                    "software" if def.code == 3 => builder.kind(Software::CONTEXT_SWITCHES),
-                    "software" => builder.kind(Software::TASK_CLOCK),
-                    _ => builder,
+                let mut builder = match PerfEvent::from_def(*def)? {
+                    PerfEvent::Raw(code) => {
+                        let mut builder = builder;
+                        let attrs = builder.attrs_mut();
+                        attrs.type_ = PERF_TYPE_RAW;
+                        attrs.config = code;
+                        builder
+                    }
+                    PerfEvent::Hardware(hw) => builder.kind(hardware_kind(hw)),
+                    PerfEvent::Software(sw) => builder.kind(software_kind(sw)),
                 };
-                if def.kind == "raw" {
-                    let attrs = builder.attrs_mut();
-                    attrs.type_ = PERF_TYPE_RAW;
-                    attrs.config = def.code;
-                }
                 // Per thread, user space only (the Builder default), never inherited.
                 builder.inherit(false);
                 counters.push(builder.build()?);
@@ -385,6 +527,10 @@ mod tests {
     #[test]
     fn event_tables_map_by_cpu_model() {
         assert_eq!(
+            events_for(&intel(0x8F), "x86_64").unwrap().0,
+            "sapphire-rapids"
+        );
+        assert_eq!(
             events_for(&intel(0xCF), "x86_64").unwrap().0,
             "emerald-rapids"
         );
@@ -392,13 +538,114 @@ mod tests {
             events_for(&intel(0xAD), "x86_64").unwrap().0,
             "granite-rapids"
         );
-        assert!(events_for(&intel(0x8F), "x86_64").is_err()); // Sapphire Rapids: unmapped
+        assert!(events_for(&intel(0x6A), "x86_64").is_err()); // Ice Lake: unmapped
         assert!(events_for("vendor_id : AuthenticAMD\n", "x86_64").is_err());
         assert_eq!(
             events_for("CPU part\t: 0xd4f\n", "aarch64").unwrap().0,
             "neoverse-v2"
         );
         assert!(events_for("CPU part\t: 0xd40\n", "aarch64").is_err());
+    }
+
+    #[test]
+    fn perf_event_dispatch_maps_known_codes_and_rejects_unknown() {
+        for def in EMERALD_RAPIDS.iter().chain(&NEOVERSE_V2) {
+            assert!(PerfEvent::from_def(*def).is_ok(), "{def:?}");
+        }
+
+        let hw_expected = [
+            (0, HardwareEvent::CpuCycles),
+            (1, HardwareEvent::Instructions),
+            (2, HardwareEvent::CacheReferences),
+            (3, HardwareEvent::CacheMisses),
+            (4, HardwareEvent::BranchInstructions),
+            (5, HardwareEvent::BranchMisses),
+            (6, HardwareEvent::BusCycles),
+            (7, HardwareEvent::StalledCyclesFrontend),
+            (8, HardwareEvent::StalledCyclesBackend),
+            (9, HardwareEvent::RefCpuCycles),
+        ];
+        for (code, expected) in hw_expected {
+            let def = EventDef {
+                column: "hw",
+                name: "HW",
+                kind: "hardware",
+                code,
+            };
+            assert_eq!(
+                PerfEvent::from_def(def).unwrap(),
+                PerfEvent::Hardware(expected)
+            );
+        }
+
+        let sw_expected = [
+            (0, SoftwareEvent::CpuClock),
+            (1, SoftwareEvent::TaskClock),
+            (2, SoftwareEvent::PageFaults),
+            (3, SoftwareEvent::ContextSwitches),
+            (4, SoftwareEvent::CpuMigrations),
+            (5, SoftwareEvent::PageFaultsMin),
+            (6, SoftwareEvent::PageFaultsMaj),
+            (7, SoftwareEvent::AlignmentFaults),
+            (8, SoftwareEvent::EmulationFaults),
+            (9, SoftwareEvent::Dummy),
+        ];
+        for (code, expected) in sw_expected {
+            let def = EventDef {
+                column: "sw",
+                name: "SW",
+                kind: "software",
+                code,
+            };
+            assert_eq!(
+                PerfEvent::from_def(def).unwrap(),
+                PerfEvent::Software(expected)
+            );
+        }
+
+        assert_eq!(
+            PerfEvent::from_def(raw("cycles", "CPU_CLK_UNHALTED.THREAD_P", 0x003C)).unwrap(),
+            PerfEvent::Raw(0x003C)
+        );
+
+        for bad in [
+            EventDef {
+                column: "bad_hw",
+                name: "BAD",
+                kind: "hardware",
+                code: 10,
+            },
+            EventDef {
+                column: "bad_sw",
+                name: "BAD",
+                kind: "software",
+                code: 10,
+            },
+            EventDef {
+                column: "bad_kind",
+                name: "BAD",
+                kind: "cache",
+                code: 0,
+            },
+        ] {
+            let err = PerfEvent::from_def(bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn reading_values_matches_columns_len() {
+        let mut earlier = Reading::default();
+        let mut later = Reading::default();
+        assert_eq!(earlier.values.len(), COLUMNS.len());
+        for i in 0..COLUMNS.len() {
+            earlier.values[i] = Some(10 + i as u64);
+            later.values[i] = Some(25 + 2 * i as u64);
+        }
+        let d = later.delta(&earlier);
+        for i in 0..COLUMNS.len() {
+            assert_eq!(d.values[i], Some(15 + i as u64));
+        }
     }
 
     #[test]

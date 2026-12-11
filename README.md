@@ -240,7 +240,7 @@ A release is a pull request that bumps `Cargo.toml`'s version and adds the versi
 section to `CHANGELOG.md`, merged, then a signed tag pushed:
 
 ```bash
-git tag -s v3.5.1 -m "treewalker-gbdt 3.5.1" && git push origin v3.5.1
+git tag -s v3.5.2 -m "treewalker-gbdt 3.5.2" && git push origin v3.5.2
 ```
 
 `.github/workflows/release.yml` checks that the tag is on `main` and names the
@@ -251,11 +251,11 @@ Once that run is green, a maintainer publishes from the tag with the credentials
 their machine; the repository and CI hold no registry token:
 
 ```bash
-git checkout v3.5.1 && cargo publish --locked -p treewalker-gbdt
+git checkout v3.5.2 && cargo publish --locked -p treewalker-gbdt
 ```
 
 `cargo package` is deterministic, so the crate this uploads is the one the release
-carries; `shasum -a 256 target/package/treewalker-gbdt-3.5.1.crate` says so.
+carries; `shasum -a 256 target/package/treewalker-gbdt-3.5.2.crate` says so.
 
 ## Using the library
 

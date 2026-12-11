@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.5.2
+
+3.5.2 fixes two bugs in the `research` ablation path and the benchmark PMU runner.
+Production prediction (`Predictor`), layout files and outputs are unchanged.
+
+### Research and benchmarks
+
+- Under `research`, `Ablation::lanes = Some(k)` now keeps the prefetch rule's distance
+  and rate (and respects `disable_restart_prefetch`) instead of clamping forced-lane
+  walks to prefetch distance 1 and rate 1, and dispatches forced lanes across the
+  compiled prefetch distances and rates.
+- In `experiments/benchmarks`, `perf_event` counter setup now maps each generic
+  `hardware` (`PERF_COUNT_HW_*`) and `software` (`PERF_COUNT_SW_*`) event code
+  explicitly and rejects unknown kinds or codes with `InvalidInput`, sizes
+  `Reading::values` from `COLUMNS.len()`, and maps Intel Sapphire Rapids (model `0x8F`)
+  to the shared Intel PMU event table.
+
 ## 3.5.1
 
 3.5.1 updates `Cargo.lock` (shipped in the packaged `.crate` archive) off yanked

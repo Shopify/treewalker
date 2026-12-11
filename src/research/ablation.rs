@@ -30,8 +30,8 @@ pub struct Ablation {
     /// steps through.
     pub disable_unsplit: bool,
     /// Walk lanes, 1 to 12, for every walk; `None` for the rule's lanes for each
-    /// walk. Forced lanes prefetch one item ahead every round, or not at all with
-    /// `disable_restart_prefetch`.
+    /// walk. Forced lanes keep the rule's prefetch distance and rate, or prefetch
+    /// nothing with `disable_restart_prefetch`.
     pub lanes: Option<usize>,
     /// Walk single rows like groups: stop at varying splits and read their
     /// precomputed one-row masks, instead of stepping through the splits as
