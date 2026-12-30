@@ -990,3 +990,123 @@ fn separated_exponents_cancel_before_rounding() {
         );
     }
 }
+
+#[test]
+fn compare_fixed_keys_to_cell_and_tree_oracles() {
+    use model::{Node, Op, Task, Tree};
+    for precision in [Precision::F32, Precision::F64] {
+        for scale in [1., 2.0_f64.powi(37), 2.0_f64.powi(65)] {
+            let f32 = precision == Precision::F32;
+            let mut trees = Vec::new();
+            let leaf = |value| Node::Leaf { value, count: None };
+            let branch = |feature, threshold, left, right| {
+                if feature == 1 {
+                    Node::Categorical {
+                        feature,
+                        categories: vec![0, 3, 19, 35],
+                        right_child: false,
+                        default_left: true,
+                        left,
+                        right,
+                        count: None,
+                    }
+                } else {
+                    Node::Numeric {
+                        feature,
+                        threshold,
+                        op: if f32 { Op::Lt } else { Op::Le },
+                        default_left: feature % 2 == 0,
+                        left,
+                        right,
+                        count: None,
+                    }
+                }
+            };
+            for i in 0..12 {
+                for j in i + 1..14 {
+                    trees.push(Tree {
+                        nodes: vec![
+                            branch(i, (j % 3) as f64 - 1., 1, 4),
+                            branch(j, i as f64 / 2., 2, 3),
+                            leaf(-(i as f64) - 0.5),
+                            leaf((j as f64 + 3.) * scale),
+                            leaf(0.25),
+                        ],
+                    });
+                }
+            }
+            let model = model::Model {
+                precision,
+                n_features: 14,
+                trees,
+                average: false,
+                base_score: 0.,
+                sigmoid: None,
+                task: Task::Regressor,
+            };
+            let cfg = WalkerConfig::builder(14)
+                .max_group_width(19)
+                .varying([12, 13])
+                .build()
+                .unwrap();
+            let forest = Forest::from_reader(
+                std::io::Cursor::new(model.to_binary(&mut Rng::new(977))),
+                ModelFormat::TreeliteBinaryV4,
+                cfg,
+                &LoadOptions::default(),
+            )
+            .unwrap();
+            let plan = forest.model.cells.as_ref().unwrap();
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx2")
+            {
+                assert!(plan.has_fixed_keys());
+            }
+            let cases = [
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                -0.,
+                0.,
+                0.5,
+                1.,
+                2.,
+                3.,
+                19.,
+                35.,
+                -1.,
+                -0.125,
+                3.125,
+                36.,
+                4_294_967_296.,
+                0.5_f64.next_up(),
+                0.5_f64.next_down(),
+                1.0_f64.next_down(),
+                f64::from_bits(1),
+                -f64::from_bits(1),
+            ];
+            for g in 0..cases.len() {
+                let mut rows = Vec::new();
+                let mut expected = Vec::new();
+                for j in 0..19 {
+                    let row: [f64; 14] = std::array::from_fn(|a| {
+                        cases[(a * 5 + g + if a >= 12 { j } else { 0 }) % cases.len()]
+                    });
+                    expected.push(model.predict(&row));
+                    rows.extend(row);
+                }
+                for vector in [true, false] {
+                    let mut out = [0.; 19];
+                    if f32 {
+                        plan.score::<true>(&rows, 14, &mut out, vector);
+                    } else {
+                        plan.score::<false>(&rows, 14, &mut out, vector);
+                    }
+                    same(&out, &expected, "fixed rank keys and mixed strips");
+                }
+            }
+        }
+    }
+}

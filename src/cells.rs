@@ -15,6 +15,9 @@ use crate::model::{ThresholdType, VaryingPredicate as Predicate, category, categ
 use std::collections::BTreeMap;
 
 // These are limits on the alternative representation, never on the model.
+#[cfg(target_arch = "x86_64")]
+mod keys;
+
 const AXES: usize = 256;
 const BLOCK: usize = 16;
 const WORK: usize = 64 << 20;
@@ -181,6 +184,7 @@ trait Limb: Copy + Into<i128> {
         _: &Cells,
         _: &[Self],
         _: &[usize],
+        _: &[u16],
         _: &[[u16; BLOCK]],
         _: &mut [Self; BLOCK],
     ) -> bool {
@@ -216,6 +220,7 @@ impl Limb for i32 {
         plan: &Cells,
         weights: &[Self],
         ranks: &[usize],
+        mixed: &[u16],
         codes: &[[u16; BLOCK]],
         sum: &mut [Self; BLOCK],
     ) -> bool {
@@ -223,7 +228,7 @@ impl Limb for i32 {
             // SAFETY: checked the two target features above. Both slices come
             // from the same compiled plan and its rank function.
             unsafe {
-                sum32(plan, weights, ranks, codes, sum);
+                sum32(plan, weights, ranks, mixed, codes, sum);
             }
             true
         } else {
@@ -235,6 +240,8 @@ limb!(i64);
 limb!(i128);
 
 pub(crate) struct Cells {
+    #[cfg(target_arch = "x86_64")]
+    keys: Option<Box<keys::Plan>>,
     exponent: i32,
     constant: i128,
     axes: Vec<Axis>,
@@ -914,7 +921,17 @@ impl Cells {
         } else {
             Weights::Full(weights)
         };
-        Some(Self {
+        #[cfg(target_arch = "x86_64")]
+        let size = match &weights {
+            Weights::Small(q) => q.len(),
+            Weights::Medium(q) => q.len(),
+            Weights::Full(q) => q.len(),
+        };
+        #[cfg(target_arch = "x86_64")]
+        let plan_bytes = (limit - size) * 16;
+        let plan = Self {
+            #[cfg(target_arch = "x86_64")]
+            keys: None,
             exponent,
             constant,
             axes,
@@ -926,7 +943,14 @@ impl Cells {
             varying,
             sparse,
             lower: Vec::new(),
-        })
+        };
+        #[cfg(target_arch = "x86_64")]
+        let plan = {
+            let mut plan = plan;
+            plan.keys = keys::Plan::build(&plan, plan_bytes, size);
+            plan
+        };
+        Some(plan)
     }
 
     pub(crate) fn score<const F32: bool>(
@@ -991,15 +1015,32 @@ impl Cells {
             long = [0; AXES];
             &mut long
         };
-        for (i, a) in self.axes[1..self.fixed].iter().enumerate() {
-            ranks[i + 1] = a.rank::<F32>(rows[a.feature]);
-        }
         let mut common = T::wrap(self.constant);
-        for p in &self.shared {
-            common = common.add(
-                weights[(self.offsets[p.base + ranks[p.a]] + self.offsets[p.stride + ranks[p.b]])
-                    as usize],
-            );
+        #[cfg(target_arch = "x86_64")]
+        let key = self.keys.as_ref().filter(|_| allow_vector).map(|k| {
+            // SAFETY: the compiler checked all target features. Runtime
+            // dispatch also selected the vector kernel. All slices belong
+            // to this plan and the checked group has at least one row.
+            let (sum, key) = unsafe { k.sum::<F32, T>(rows, ranks, weights, self.shared.len()) };
+            common = common.add(sum);
+            key
+        });
+        #[cfg(target_arch = "x86_64")]
+        let mixed = key.as_ref().map(|k| &k.0[self.shared.len()..]);
+        #[cfg(not(target_arch = "x86_64"))]
+        let mixed: Option<&[u16]> = None;
+        if mixed.is_none() {
+            for (i, a) in self.axes[1..self.fixed].iter().enumerate() {
+                ranks[i + 1] = a.rank::<F32>(rows[a.feature]);
+            }
+
+            for p in &self.shared {
+                common = common.add(
+                    weights[(self.offsets[p.base + ranks[p.a]]
+                        + self.offsets[p.stride + ranks[p.b]])
+                        as usize],
+                );
+            }
         }
         for p in &self.sparse {
             if p.b < self.fixed {
@@ -1024,27 +1065,59 @@ impl Cells {
         {
             let n = result.len();
             let mut sum = [common; BLOCK];
-            for (a, row) in self.axes[self.fixed..].iter().zip(&mut codes[self.fixed..]) {
-                a.rank_block::<F32>(values, nf, row, n);
+            #[cfg(target_arch = "x86_64")]
+            let skip = self
+                .keys
+                .as_ref()
+                .filter(|_| allow_vector && n == BLOCK)
+                .map_or(0, |k| {
+                    // SAFETY: feature detection guarded plan creation, and
+                    // this branch is restricted to full 16-row tiles.
+                    unsafe {
+                        k.varying::<F32>(values, nf, codes);
+                    }
+                    k.skip
+                });
+            #[cfg(not(target_arch = "x86_64"))]
+            let skip = 0u32;
+            for (i, (a, row)) in self.axes[self.fixed..]
+                .iter()
+                .zip(&mut codes[self.fixed..])
+                .enumerate()
+            {
+                if i >= 32 || skip & (1 << i) == 0 {
+                    a.rank_block::<F32>(values, nf, row, n);
+                }
             }
             #[cfg(target_arch = "x86_64")]
             let done = allow_vector
                 && n >= 8
                 && !self.mixed.is_empty()
                 && self.axes.len() - self.fixed < self.fixed
-                && T::vector(self, weights, ranks, codes, &mut sum);
+                && T::vector(
+                    self,
+                    weights,
+                    ranks,
+                    mixed.unwrap_or_default(),
+                    codes,
+                    &mut sum,
+                );
             #[cfg(not(target_arch = "x86_64"))]
             let done = {
                 let _ = allow_vector;
                 false
             };
             if !done {
+                let mut keys = mixed.unwrap_or_default().iter();
                 for strip in &self.mixed {
                     let code = &codes[strip.b];
                     if strip.width <= 32 && strip.width <= n * 2 && strip.rows.len() > 1 {
                         let mut scratch = [T::wrap(0); 32];
                         for p in &strip.rows {
-                            let offset = self.offsets[p.base + ranks[p.a]] as usize;
+                            let offset = keys.next().map_or_else(
+                                || self.offsets[p.base + ranks[p.a]] as usize,
+                                |&id| usize::from(id),
+                            );
                             let row = &weights[offset..offset + strip.width];
                             for (to, &value) in scratch.iter_mut().zip(row) {
                                 *to = to.add(value);
@@ -1056,7 +1129,10 @@ impl Cells {
                         continue;
                     }
                     for p in &strip.rows {
-                        let offset = self.offsets[p.base + ranks[p.a]] as usize;
+                        let offset = keys.next().map_or_else(
+                            || self.offsets[p.base + ranks[p.a]] as usize,
+                            |&id| usize::from(id),
+                        );
                         for j in 0..n {
                             sum[j] = sum[j].add(weights[offset + usize::from(code[j])]);
                         }
@@ -1117,6 +1193,7 @@ unsafe fn sum32(
     plan: &Cells,
     weights: &[i32],
     ranks: &[usize],
+    mixed: &[u16],
     codes: &[[u16; BLOCK]],
     total: &mut [i32; BLOCK],
 ) {
@@ -1134,6 +1211,7 @@ unsafe fn sum32(
     unsafe {
         let get = |i: usize| _mm512_cvtepu16_epi32(_mm256_loadu_si256(codes[i].as_ptr().cast()));
         let mut sum = _mm512_loadu_si512(total.as_ptr().cast());
+        let mut keys = mixed.iter();
         for strip in &plan.mixed {
             let col = get(strip.b);
             if strip.width <= 32 {
@@ -1141,7 +1219,10 @@ unsafe fn sum32(
                 let mut lo = _mm512_setzero_si512();
                 let mut hi = lo;
                 for pair in &strip.rows {
-                    let offset = plan.offsets[pair.base + ranks[pair.a]] as usize;
+                    let offset = keys.next().map_or_else(
+                        || plan.offsets[pair.base + ranks[pair.a]] as usize,
+                        |&id| usize::from(id),
+                    );
                     let p = weights[offset..offset + strip.width].as_ptr();
                     lo = _mm512_add_epi32(lo, _mm512_maskz_loadu_epi32(mask as u16, p));
                     if strip.width > 16 {
@@ -1154,7 +1235,10 @@ unsafe fn sum32(
                 sum = _mm512_add_epi32(sum, _mm512_permutex2var_epi32(lo, col, hi));
             } else {
                 for pair in &strip.rows {
-                    let offset = plan.offsets[pair.base + ranks[pair.a]] as usize;
+                    let offset = keys.next().map_or_else(
+                        || plan.offsets[pair.base + ranks[pair.a]] as usize,
+                        |&id| usize::from(id),
+                    );
                     let p = weights[offset..offset + strip.width].as_ptr();
                     sum = _mm512_add_epi32(sum, _mm512_i32gather_epi32::<4>(col, p));
                 }
@@ -1173,6 +1257,13 @@ unsafe fn sum32(
             sum = _mm512_add_epi32(sum, _mm512_i32gather_epi32::<4>(pos, weights.as_ptr()));
         }
         _mm512_storeu_si512(total.as_mut_ptr().cast(), sum);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+impl Cells {
+    pub(crate) const fn has_fixed_keys(&self) -> bool {
+        self.keys.is_some()
     }
 }
 
