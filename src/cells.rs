@@ -180,8 +180,8 @@ trait Limb: Copy + Into<i128> {
     fn vector(
         _: &Cells,
         _: &[Self],
-        _: &[usize; AXES],
-        _: &[[u16; BLOCK]; AXES],
+        _: &[usize],
+        _: &[[u16; BLOCK]],
         _: &mut [Self; BLOCK],
     ) -> bool {
         false
@@ -215,8 +215,8 @@ impl Limb for i32 {
     fn vector(
         plan: &Cells,
         weights: &[Self],
-        ranks: &[usize; AXES],
-        codes: &[[u16; BLOCK]; AXES],
+        ranks: &[usize],
+        codes: &[[u16; BLOCK]],
         sum: &mut [Self; BLOCK],
     ) -> bool {
         if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vl") {
@@ -245,6 +245,7 @@ pub(crate) struct Cells {
     mixed: Vec<Strip>,
     varying: Vec<Pair>,
     sparse: Vec<Sparse>,
+    lower: Vec<Self>,
 }
 
 // Sum the signed corners dominated by (x,y). Sweep x and keep a root for
@@ -584,6 +585,57 @@ fn materialize(
     Some(())
 }
 
+// An independent power-of-two lattice for every block of trees. Each block
+// sum has at most 53 significant bits. If it is nonzero, the sum has
+// magnitude >= 2^low; even the shorter half-ulp at a power of two is at
+// least 2^(low-54). Require the absolute sum of ALL remaining trees to be
+// strictly smaller. Thus the highest nonzero block determines the rounded
+// answer, including exact cancellation, overflow and subnormals.
+fn bands(d: &Decoded) -> Option<Vec<(i32, Vec<usize>)>> {
+    let mut ranges = Vec::new();
+    for i in 0..d.trees.len() {
+        let (mut low, mut top) = (i32::MAX, i32::MIN);
+        for node in d.nodes(i).iter().filter(|v| v.is_leaf()) {
+            let (m, e) = exact::decompose(node.value());
+            if m != 0 {
+                low = low.min(e + m.trailing_zeros() as i32);
+                top = top.max(e + 64 - m.leading_zeros() as i32);
+            }
+        }
+        if top != i32::MIN {
+            ranges.push((top, low, i));
+        }
+    }
+    ranges.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+    let mut groups = Vec::new();
+    let mut index = 0;
+    while index < ranges.len() {
+        let top = ranges[index].0;
+        let mut low = ranges[index].1;
+        let mut trees = Vec::new();
+        loop {
+            let (_, lo, t) = ranges[index];
+            low = low.min(lo);
+            trees.push(t);
+            index += 1;
+            if top - low + trees.len().next_power_of_two().ilog2() as i32 > 53 {
+                return None;
+            }
+            let remaining = ranges.len() - index;
+            if remaining == 0
+                || ranges[index].0 + remaining.next_power_of_two().ilog2() as i32 <= low - 54
+            {
+                break;
+            }
+        }
+        if groups.len() >= 12 {
+            return None;
+        }
+        groups.push((-low, trees));
+    }
+    Some(groups)
+}
+
 impl Cells {
     pub(crate) fn compile(
         d: &Decoded,
@@ -592,12 +644,32 @@ impl Cells {
         plan: Plan,
         budget: u64,
     ) -> Option<Box<Self>> {
-        let Plan::Fixed(exponent) = plan else {
-            return None;
-        };
-        if d.trees.len() < 16 || d.trees.len() > 100_000 || d.trees.iter().any(|t| t.count > 7) {
+        if d.trees.is_empty() || d.trees.len() > 100_000 || d.trees.iter().any(|t| t.count > 7) {
             return None;
         }
+        if let Plan::Fixed(exponent) = plan {
+            return Self::part(d, categories, kind, exponent, budget, None).map(Box::new);
+        }
+        let groups = bands(d)?;
+        let budget = budget.min(16 << 20) / groups.len().max(1) as u64;
+        let mut parts = groups.iter().map(|(exponent, trees)| {
+            Self::part(d, categories, kind, *exponent, budget, Some(trees))
+        });
+        let mut result = parts.next()??;
+        for part in parts {
+            result.lower.push(part?);
+        }
+        Some(Box::new(result))
+    }
+
+    fn part(
+        d: &Decoded,
+        categories: &[u32],
+        kind: ThresholdType,
+        exponent: i32,
+        budget: u64,
+        selected: Option<&[usize]>,
+    ) -> Option<Self> {
         let f32 = matches!(kind, ThresholdType::F32);
         let mut work = WORK;
         let mut keys = BTreeMap::<(bool, u32, bool), Axis>::new();
@@ -619,7 +691,7 @@ impl Cells {
                     } else {
                         p.value
                     };
-                    if !v.is_finite() {
+                    if v.is_nan() {
                         return None;
                     }
                     cuts.push(v);
@@ -724,8 +796,8 @@ impl Cells {
             constant: 0,
         };
         let mut bound = 0u128;
-        for t in 0..d.trees.len() {
-            let nodes = d.nodes(t);
+        for local in 0..selected.map_or(d.trees.len(), <[usize]>::len) {
+            let nodes = d.nodes(selected.map_or(local, |ids| ids[local]));
             let mut at = 0;
             let peak = nodes
                 .iter()
@@ -842,7 +914,7 @@ impl Cells {
         } else {
             Weights::Full(weights)
         };
-        Some(Box::new(Self {
+        Some(Self {
             exponent,
             constant,
             axes,
@@ -853,10 +925,41 @@ impl Cells {
             mixed: mixed.into_values().collect(),
             varying,
             sparse,
-        }))
+            lower: Vec::new(),
+        })
     }
 
     pub(crate) fn score<const F32: bool>(
+        &self,
+        rows: &[f64],
+        nf: usize,
+        out: &mut [f64],
+        allow_vector: bool,
+    ) {
+        self.score_part::<F32>(rows, nf, out, allow_vector);
+        if self.lower.is_empty() {
+            return;
+        }
+        let mut partial = [0.; BLOCK];
+        for (data, result) in rows
+            .chunks(nf.saturating_mul(BLOCK))
+            .zip(out.chunks_mut(BLOCK))
+        {
+            for part in &self.lower {
+                if !result.contains(&0.) {
+                    break;
+                }
+                part.score_part::<F32>(data, nf, &mut partial[..result.len()], allow_vector);
+                for (value, &next) in result.iter_mut().zip(&partial) {
+                    if *value == 0. {
+                        *value = next;
+                    }
+                }
+            }
+        }
+    }
+
+    fn score_part<const F32: bool>(
         &self,
         rows: &[f64],
         nf: usize,
@@ -878,7 +981,16 @@ impl Cells {
         weights: &[T],
         allow_vector: bool,
     ) {
-        let mut ranks = [0; AXES];
+        // Most models use a small subset of the axis limit. Avoid clearing
+        // the uncommon large buffers on the latency-sensitive path.
+        let (mut short, mut long);
+        let ranks: &mut [usize] = if self.fixed <= 32 {
+            short = [0; 32];
+            &mut short
+        } else {
+            long = [0; AXES];
+            &mut long
+        };
         for (i, a) in self.axes[1..self.fixed].iter().enumerate() {
             ranks[i + 1] = a.rank::<F32>(rows[a.feature]);
         }
@@ -894,7 +1006,18 @@ impl Cells {
                 common = common.add(T::wrap(p.at(ranks[p.a], ranks[p.b])));
             }
         }
-        let mut codes = [[0u16; BLOCK]; AXES];
+        if self.fixed == self.axes.len() {
+            out.fill(exact::to_f64(common.into(), self.exponent));
+            return;
+        }
+        let (mut local, mut fallback);
+        let codes: &mut [[u16; BLOCK]] = if self.axes.len() <= 32 {
+            local = [[0; BLOCK]; 32];
+            &mut local
+        } else {
+            fallback = [[0; BLOCK]; AXES];
+            &mut fallback
+        };
         for (values, result) in rows
             .chunks(nf.saturating_mul(BLOCK))
             .zip(out.chunks_mut(BLOCK))
@@ -905,7 +1028,11 @@ impl Cells {
                 a.rank_block::<F32>(values, nf, row, n);
             }
             #[cfg(target_arch = "x86_64")]
-            let done = allow_vector && n >= 8 && T::vector(self, weights, &ranks, &codes, &mut sum);
+            let done = allow_vector
+                && n >= 8
+                && !self.mixed.is_empty()
+                && self.axes.len() - self.fixed < self.fixed
+                && T::vector(self, weights, ranks, codes, &mut sum);
             #[cfg(not(target_arch = "x86_64"))]
             let done = {
                 let _ = allow_vector;
@@ -964,8 +1091,18 @@ impl Cells {
                     }
                 }
             }
-            for (v, s) in result.iter_mut().zip(sum) {
-                *v = exact::to_f64(s.into(), self.exponent);
+            // For a normal power-of-two scale, converting a signed narrow
+            // integer rounds exactly once. Scaling cannot lose precision:
+            // every nonzero scaled integer is at least the smallest normal.
+            if size_of::<T>() <= 8 && (-1023..=1022).contains(&self.exponent) {
+                let scale = f64::from_bits(((1023 - self.exponent) as u64) << 52);
+                for (v, s) in result.iter_mut().zip(sum) {
+                    *v = (s.into() as i64) as f64 * scale;
+                }
+            } else {
+                for (v, s) in result.iter_mut().zip(sum) {
+                    *v = exact::to_f64(s.into(), self.exponent);
+                }
             }
         }
     }
@@ -979,8 +1116,8 @@ impl Cells {
 unsafe fn sum32(
     plan: &Cells,
     weights: &[i32],
-    ranks: &[usize; AXES],
-    codes: &[[u16; BLOCK]; AXES],
+    ranks: &[usize],
+    codes: &[[u16; BLOCK]],
     total: &mut [i32; BLOCK],
 ) {
     use std::arch::x86_64::{

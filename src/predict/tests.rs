@@ -923,3 +923,70 @@ fn exact_shallow_cells() {
         }
     }
 }
+
+#[test]
+fn separated_exponents_cancel_before_rounding() {
+    use model::{Node, Op, Task, Tree};
+    let stump = |lo, hi| Tree {
+        nodes: vec![
+            Node::Numeric {
+                feature: 0,
+                op: Op::Le,
+                threshold: 0.,
+                default_left: true,
+                left: 1,
+                right: 2,
+                count: None,
+            },
+            Node::Leaf {
+                value: lo,
+                count: None,
+            },
+            Node::Leaf {
+                value: hi,
+                count: None,
+            },
+        ],
+    };
+    let huge = 2.0_f64.powi(500);
+    let tiny = f64::from_bits(1);
+    for tie in [false, true] {
+        let mut trees = vec![stump(huge, huge), stump(-huge, huge), stump(tiny, tiny)];
+        if tie {
+            trees.push(stump(1., 1.));
+            trees.push(stump(2.0_f64.powi(-53), 0.));
+        }
+        trees.resize(16, stump(0., 0.));
+        let model = model::Model {
+            precision: Precision::F64,
+            n_features: 1,
+            trees,
+            average: false,
+            base_score: 0.,
+            sigmoid: None,
+            task: Task::Regressor,
+        };
+        let config = WalkerConfig::builder(1)
+            .max_group_width(33)
+            .varying([0])
+            .build()
+            .unwrap();
+        let forest = Forest::from_reader(
+            std::io::Cursor::new(model.to_binary(&mut Rng::new(88))),
+            ModelFormat::TreeliteBinaryV4,
+            config,
+            &LoadOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(forest.model.cells.is_some(), !tie);
+        let data: Vec<_> = (0..33).map(|i| [0., 1., f64::NAN][i % 3]).collect();
+        let expected: Vec<_> = data.iter().map(|&x| model.predict(&[x])).collect();
+        let mut actual = [0.; 33];
+        forest.predictor().predict_group(&data, &mut actual);
+        same(
+            &actual,
+            &expected,
+            "separated exponents and half-ulp fallback",
+        );
+    }
+}
