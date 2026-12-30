@@ -239,6 +239,8 @@ pub(super) struct Common {
 
 /// The kernel's scratch, sized for the model and its configuration.
 pub(super) struct Scratch {
+    #[cfg(target_arch = "x86_64")]
+    pub(super) panel: Option<Box<crate::cells::panel::Panel>>,
     pub(super) common: Common,
     pub(super) q32: Queues<u32>,
     pub(super) q64: Queues<u64>,
@@ -362,6 +364,12 @@ impl Scratch {
         );
         check_arena(rows, arena_bytes);
         let scratch = Self {
+            #[cfg(target_arch = "x86_64")]
+            panel: model
+                .cells
+                .as_deref()
+                .filter(|_| rows >= 8)
+                .and_then(crate::cells::panel::Panel::reserve),
             common: Common {
                 bins: layout.bins.new_bins(),
                 roots,

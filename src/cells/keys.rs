@@ -2,12 +2,14 @@
 //! vector of offsets to the fixed interaction tables and mixed strips.
 use super::{Axis, Cells, Limb};
 use std::arch::x86_64::{
-    __m512i, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _CMP_UNORD_Q, _mm_storeu_si128, _mm256_add_epi32,
-    _mm256_cvtepi32_epi16, _mm256_i32gather_epi32, _mm256_loadu_si256, _mm256_mask_add_epi32,
-    _mm256_mask_mov_epi32, _mm256_set1_epi32, _mm256_storeu_si256, _mm512_add_epi64,
-    _mm512_cmp_pd_mask, _mm512_cvtpd_ps, _mm512_cvtps_pd, _mm512_cvttpd_epi32, _mm512_fmadd_pd,
-    _mm512_i32gather_pd, _mm512_load_si512, _mm512_loadu_pd, _mm512_mask_mov_pd, _mm512_max_pd,
-    _mm512_min_pd, _mm512_set1_pd, _mm512_setzero_pd, _mm512_setzero_si512, _mm512_store_si512,
+    __m256i, __m512d, __m512i, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _CMP_UNORD_Q, _mm_storeu_si128,
+    _mm256_add_epi32, _mm256_and_si256, _mm256_cvtepi32_epi16, _mm256_i32gather_epi32,
+    _mm256_loadu_si256, _mm256_mask_add_epi32, _mm256_mask_mov_epi32, _mm256_set1_epi32,
+    _mm256_srli_epi32, _mm256_storeu_si256, _mm512_add_epi64, _mm512_and_si512,
+    _mm512_castpd_si512, _mm512_castsi512_pd, _mm512_cmp_pd_mask, _mm512_cvtepi64_epi32,
+    _mm512_cvtpd_ps, _mm512_cvtps_pd, _mm512_cvttpd_epi32, _mm512_fmadd_pd, _mm512_i32gather_pd,
+    _mm512_load_si512, _mm512_loadu_pd, _mm512_mask_mov_pd, _mm512_max_pd, _mm512_min_pd,
+    _mm512_set1_epi64, _mm512_set1_pd, _mm512_setzero_pd, _mm512_setzero_si512, _mm512_store_si512,
 };
 
 #[derive(Default)]
@@ -92,6 +94,17 @@ impl Plan {
                 }
             }
         }
+        // A binary32 threshold promoted to f64 always has 29 zero low
+        // bits. The same packing works for binary64 cuts if bits 1..9
+        // are unused. Preserve bit 0 even when it is set. Categorical
+        // slots carry their label rank in the placeholder threshold.
+        if plan.levels.iter().all(|v| v.to_bits() & 0x3fe == 0) {
+            for (v, &rank) in plan.levels.iter_mut().zip(&plan.ids) {
+                debug_assert!((0..=256).contains(&rank));
+                *v = f64::from_bits(v.to_bits() | ((rank as u64) << 1));
+            }
+            plan.ids = Vec::new();
+        }
         if plan.bytes() + rows * size_of::<Key>() > budget.min(2 << 20) {
             return None;
         }
@@ -118,6 +131,27 @@ impl Plan {
         Some(Box::new(plan))
     }
 
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx2")]
+    unsafe fn lookup(&self, index: __m256i) -> (__m512d, __m256i) {
+        // SAFETY: callers clamp the bin in each lane to the map's
+        // allocated interval before adding its base. An empty id array
+        // means the rank was embedded in the threshold, never gathered.
+        unsafe {
+            let v = _mm512_i32gather_pd::<8>(index, self.levels.as_ptr());
+            if self.ids.is_empty() {
+                let bits = _mm512_castpd_si512(v);
+                let t = _mm512_castsi512_pd(_mm512_and_si512(bits, _mm512_set1_epi64(!0x3fe)));
+                let id = _mm256_and_si256(
+                    _mm256_srli_epi32::<1>(_mm512_cvtepi64_epi32(bits)),
+                    _mm256_set1_epi32(511),
+                );
+                (t, id)
+            } else {
+                (v, _mm256_i32gather_epi32::<4>(self.ids.as_ptr(), index))
+            }
+        }
+    }
     #[target_feature(enable = "avx512f,avx512vl,avx2")]
     pub(super) unsafe fn varying<const F32: bool>(
         &self,
@@ -125,10 +159,26 @@ impl Plan {
         nf: usize,
         codes: &mut [[u16; 16]],
     ) {
+        // SAFETY: our caller checked the entire block and target ISA.
+        unsafe {
+            self.selected::<F32>(values, nf, codes, 0);
+        }
+    }
+    #[target_feature(enable = "avx512f,avx512vl,avx2")]
+    pub(super) unsafe fn selected<const F32: bool>(
+        &self,
+        values: &[f64],
+        nf: usize,
+        codes: &mut [[u16; 16]],
+        wanted: usize,
+    ) {
         // SAFETY: the caller passes sixteen full rows. Use ordinary checked
         // indexing to form the input, and bounded bins as in fixed ranks.
         unsafe {
             for &(axis, feature, ref map) in &self.varying {
+                if wanted != 0 && axis != wanted {
+                    continue;
+                }
                 let mut input = [0.; 16];
                 for (i, v) in input.iter_mut().enumerate() {
                     *v = values[i * nf + feature];
@@ -148,8 +198,7 @@ impl Plan {
                         _mm512_set1_pd(map.last[0]),
                     ));
                     let index = _mm256_add_epi32(bin, _mm256_set1_epi32(map.offset[0]));
-                    let t = _mm512_i32gather_pd::<8>(index, self.levels.as_ptr());
-                    let id = _mm256_i32gather_epi32::<4>(self.ids.as_ptr(), index);
+                    let (t, id) = self.lookup(index);
                     let crossed = if F32 {
                         _mm512_cmp_pd_mask::<_CMP_GE_OQ>(x, t)
                     } else {
@@ -180,7 +229,7 @@ impl Plan {
         // SAFETY: the caller passes the original validated input with at
         // least one row. Each lane uses a model feature, or feature 0 for
         // padding. Clamp to [0,last] before truncation, including NaN -> 0;
-        // offset..=offset+last fits both arrays by construction. All maps
+        // offset..=offset+last fits each present array by construction. All maps
         // are full eight-lane arrays and key rows are 256 bytes, aligned.
         unsafe {
             for (m, r) in self.map.iter().zip(ranks[1..].chunks_mut(8)) {
@@ -205,8 +254,7 @@ impl Plan {
                 );
                 let bin = _mm512_cvttpd_epi32(_mm512_min_pd(_mm512_max_pd(z, zero), last));
                 let index = _mm256_add_epi32(bin, _mm256_loadu_si256(m.offset.as_ptr().cast()));
-                let t = _mm512_i32gather_pd::<8>(index, self.levels.as_ptr());
-                let id = _mm256_i32gather_epi32::<4>(self.ids.as_ptr(), index);
+                let (t, id) = self.lookup(index);
                 let crossed = if F32 {
                     _mm512_cmp_pd_mask::<_CMP_GE_OQ>(x, t)
                 } else {

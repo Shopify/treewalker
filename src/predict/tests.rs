@@ -1087,6 +1087,74 @@ fn compare_fixed_keys_to_cell_and_tree_oracles() {
                 f64::from_bits(1),
                 -f64::from_bits(1),
             ];
+            #[cfg(target_arch = "x86_64")]
+            if scale > 1.
+                && is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx512dq")
+                && is_x86_feature_detected!("avx2")
+            {
+                for width in [8, 11, 16] {
+                    for moving in [false, true] {
+                        let mut learned = crate::cells::panel::Panel::reserve(plan).unwrap();
+                        let mut predictor = forest.predictor();
+                        for g in 0..13 {
+                            let mut rows = Vec::new();
+                            let mut expected = Vec::new();
+                            for j in 0..width {
+                                let mut row: [f64; 14] =
+                                    std::array::from_fn(|a| cases[(a * 5 + g) % cases.len()]);
+                                row[12] =
+                                    [0., -0., 1., 1.0_f64.next_down(), 2.5, 2.5_f64.next_up()]
+                                        [j % 6];
+                                row[13] = if moving {
+                                    if g == 6 {
+                                        f64::NAN
+                                    } else if g % 2 == 0 {
+                                        -1.
+                                    } else {
+                                        3.
+                                    }
+                                } else {
+                                    0.5
+                                };
+                                // In binary64 <= 0, both zero and -infinity are
+                                // in the first cell: changes within a cell must hit.
+                                if g == 8 && j == 0 && !f32 {
+                                    row[12] = f64::NEG_INFINITY;
+                                }
+                                if j + 1 == width {
+                                    match g {
+                                        7 | 11 => row[12] = f64::NAN,
+                                        9 => row[12] = f64::INFINITY,
+                                        _ => {}
+                                    }
+                                }
+                                expected.push(model.predict(&row));
+                                rows.extend(row);
+                            }
+                            let mut result = vec![f64::NAN; width];
+                            // SAFETY: the matching plan, precision and width were used
+                            // to build these complete, feature-consistent rows.
+                            let hit = unsafe {
+                                if f32 {
+                                    learned.score::<true>(plan, &rows, 14, &mut result)
+                                } else {
+                                    learned.score::<false>(plan, &rows, 14, &mut result)
+                                }
+                            };
+                            assert_eq!(hit, (4..11).contains(&g) && g != 7 && g != 9);
+                            if hit {
+                                same(&result, &expected, "inferred per-lane coefficients");
+                            } else {
+                                assert!(result.iter().all(|v| v.is_nan()));
+                            }
+                            predictor.predict_group(&rows, &mut result);
+                            same(&result, &expected, "automatic panel and dispatch fallback");
+                        }
+                    }
+                }
+            }
             for g in 0..cases.len() {
                 let mut rows = Vec::new();
                 let mut expected = Vec::new();

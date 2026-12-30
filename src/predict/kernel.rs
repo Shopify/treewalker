@@ -175,6 +175,15 @@ impl Model {
                 && !ABLATE
                 && let Some(cells) = &self.cells
             {
+                #[cfg(target_arch = "x86_64")]
+                if X::AVX512
+                    && let Some(p) = s.panel.as_mut()
+                    // SAFETY: workspace and cells share a model. The API
+                    // checked group bounds and dispatched its precision.
+                    && unsafe { p.score::<F32>(cells, rows, nf, results) }
+                {
+                    continue;
+                }
                 cells.score::<F32>(rows, nf, results, X::AVX512);
                 continue;
             }
