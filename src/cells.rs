@@ -180,7 +180,7 @@ trait Limb: Copy + Into<i128> {
     fn wrap(value: i128) -> Self;
     fn add(self, rhs: Self) -> Self;
     #[cfg(target_arch = "x86_64")]
-    fn vector(
+    fn vector<const KEYED: bool>(
         _: &Cells,
         _: &[Self],
         _: &[usize],
@@ -216,7 +216,7 @@ impl Limb for i32 {
     }
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn vector(
+    fn vector<const KEYED: bool>(
         plan: &Cells,
         weights: &[Self],
         ranks: &[usize],
@@ -228,7 +228,7 @@ impl Limb for i32 {
             // SAFETY: checked the two target features above. Both slices come
             // from the same compiled plan and its rank function.
             unsafe {
-                sum32(plan, weights, ranks, mixed, codes, sum);
+                sum32::<KEYED>(plan, weights, ranks, mixed, codes, sum);
             }
             true
         } else {
@@ -1005,6 +1005,23 @@ impl Cells {
         weights: &[T],
         allow_vector: bool,
     ) {
+        // Split outside the axis and strip loops: the ordinary scalar
+        // path does not have to consult a rank mask or mixed keys.
+        #[cfg(target_arch = "x86_64")]
+        if allow_vector && self.keys.is_some() {
+            return self.evaluate_inner::<F32, T, true>(rows, nf, out, weights, allow_vector);
+        }
+        self.evaluate_inner::<F32, T, false>(rows, nf, out, weights, allow_vector);
+    }
+
+    fn evaluate_inner<const F32: bool, T: Limb, const KEYED: bool>(
+        &self,
+        rows: &[f64],
+        nf: usize,
+        out: &mut [f64],
+        weights: &[T],
+        allow_vector: bool,
+    ) {
         // Most models use a small subset of the axis limit. Avoid clearing
         // the uncommon large buffers on the latency-sensitive path.
         let (mut short, mut long);
@@ -1017,7 +1034,7 @@ impl Cells {
         };
         let mut common = T::wrap(self.constant);
         #[cfg(target_arch = "x86_64")]
-        let key = self.keys.as_ref().filter(|_| allow_vector).map(|k| {
+        let key = self.keys.as_ref().filter(|_| KEYED).map(|k| {
             // SAFETY: the compiler checked all target features. Runtime
             // dispatch also selected the vector kernel. All slices belong
             // to this plan and the checked group has at least one row.
@@ -1069,7 +1086,7 @@ impl Cells {
             let skip = self
                 .keys
                 .as_ref()
-                .filter(|_| allow_vector && n == BLOCK)
+                .filter(|_| KEYED && n == BLOCK)
                 .map_or(0, |k| {
                     // SAFETY: feature detection guarded plan creation, and
                     // this branch is restricted to full 16-row tiles.
@@ -1085,7 +1102,7 @@ impl Cells {
                 .zip(&mut codes[self.fixed..])
                 .enumerate()
             {
-                if i >= 32 || skip & (1 << i) == 0 {
+                if !KEYED || i >= 32 || skip & (1 << i) == 0 {
                     a.rank_block::<F32>(values, nf, row, n);
                 }
             }
@@ -1094,7 +1111,7 @@ impl Cells {
                 && n >= 8
                 && !self.mixed.is_empty()
                 && self.axes.len() - self.fixed < self.fixed
-                && T::vector(
+                && T::vector::<KEYED>(
                     self,
                     weights,
                     ranks,
@@ -1189,7 +1206,7 @@ impl Cells {
 // from the same axis. Only active output rows are finalized.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl")]
-unsafe fn sum32(
+unsafe fn sum32<const KEYED: bool>(
     plan: &Cells,
     weights: &[i32],
     ranks: &[usize],
@@ -1211,7 +1228,7 @@ unsafe fn sum32(
     unsafe {
         let get = |i: usize| _mm512_cvtepu16_epi32(_mm256_loadu_si256(codes[i].as_ptr().cast()));
         let mut sum = _mm512_loadu_si512(total.as_ptr().cast());
-        let mut keys = mixed.iter();
+        let mut keys = if KEYED { mixed } else { &[] }.iter();
         for strip in &plan.mixed {
             let col = get(strip.b);
             if strip.width <= 32 {
