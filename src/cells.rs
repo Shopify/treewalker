@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 mod keys;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod panel;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod ramp;
 
 const AXES: usize = 256;
 const BLOCK: usize = 16;
@@ -242,6 +244,8 @@ limb!(i64);
 limb!(i128);
 
 pub(crate) struct Cells {
+    #[cfg(target_arch = "x86_64")]
+    ramp_bound: u128,
     #[cfg(target_arch = "x86_64")]
     limbs: bool,
     #[cfg(target_arch = "x86_64")]
@@ -934,6 +938,8 @@ impl Cells {
         #[cfg(target_arch = "x86_64")]
         let plan_bytes = (limit - size) * 16;
         let plan = Self {
+            #[cfg(target_arch = "x86_64")]
+            ramp_bound: bound,
             #[cfg(target_arch = "x86_64")]
             limbs: bound < 1 << 104 && (-1023..=1022).contains(&exponent),
             #[cfg(target_arch = "x86_64")]

@@ -1178,3 +1178,121 @@ fn compare_fixed_keys_to_cell_and_tree_oracles() {
         }
     }
 }
+
+/// An arbitrary sweep in column 15, with nonstandard stationary values,
+/// unobserved fixed ranks, exact ties, missing inputs and guard failures.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn compare_verified_sweep_to_unspecialized_calls() {
+    use model::{Node, Op, Task, Tree};
+    for precision in [Precision::F32, Precision::F64] {
+        let narrow = precision == Precision::F32;
+        let split = |feature, threshold, left, right| Node::Numeric {
+            feature,
+            threshold,
+            op: if narrow { Op::Lt } else { Op::Le },
+            default_left: feature % 2 == 0,
+            left,
+            right,
+            count: None,
+        };
+        let leaf = |value| Node::Leaf { value, count: None };
+        let fixed = [0, 7, 8, 9, 10, 11, 12, 13];
+        let mut trees = Vec::new();
+        for (i, &feature) in fixed.iter().enumerate() {
+            for &other in &fixed[i + 1..] {
+                trees.push(Tree {
+                    nodes: vec![
+                        split(feature, 2.5, 1, 4),
+                        split(other, 4., 2, 3),
+                        leaf(-0.125),
+                        leaf(0.25),
+                        leaf(-0.5),
+                    ],
+                });
+            }
+            for k in 1..=12 {
+                trees.push(Tree {
+                    nodes: vec![
+                        split(feature, 1., 1, 4),
+                        split(15, f64::from(k) / 2., 2, 3),
+                        leaf(0.125),
+                        leaf(-0.0625),
+                        leaf(if narrow { 0.25 } else { 2.0_f64.powi(-65) }),
+                    ],
+                });
+            }
+        }
+        trees.push(Tree {
+            nodes: vec![
+                split(15, 4., 1, 4),
+                split(19, -1., 2, 3),
+                leaf(0.75),
+                leaf(-0.5),
+                leaf(-0.375),
+            ],
+        });
+        let source = model::Model {
+            precision,
+            n_features: 20,
+            trees,
+            average: false,
+            base_score: -0.25,
+            sigmoid: Some(1.),
+            task: Task::Regressor,
+        };
+        let cfg = WalkerConfig::builder(20)
+            .max_group_width(23)
+            .varying([15, 19])
+            .build()
+            .unwrap();
+        let forest = Forest::from_reader(
+            std::io::Cursor::new(source.to_binary(&mut Rng::new(155))),
+            ModelFormat::TreeliteBinaryV4,
+            cfg,
+            &LoadOptions::default(),
+        )
+        .unwrap();
+        let mut scorer = forest.predictor();
+        let mut direct = crate::cells::ramp::Plan::reserve(&forest.model);
+        if is_x86_feature_detected!("avx512vbmi")
+            && is_x86_feature_detected!("avx512vnni")
+            && matches!(crate::predict::level().name(), "native" | "v4")
+        {
+            assert!(direct.is_some());
+        }
+        let mut input = [0.; 320];
+        for (g, driver) in [1.0, 0., 2.5, 3., 5., 7.5, 0.5, 4., 9., f64::INFINITY, 1.]
+            .into_iter()
+            .enumerate()
+        {
+            for (j, row) in input.chunks_exact_mut(20).enumerate() {
+                row[..14].fill(if g % 2 == 0 { driver } else { f64::NAN });
+                row[0] = driver;
+                row[15] = driver * (j as f64 / 15.);
+                row[19] = j as f64 - 7.5;
+            }
+            if g == 4 {
+                input[319] = f64::NAN;
+            } else if g == 7 {
+                input[315] = f64::INFINITY;
+            }
+            let mut expected = [0.; 16];
+            let mut actual = [0.; 16];
+            scorer.predict_groups(&input, &[0, 16], &mut expected);
+            if let Some(plan) = &mut direct {
+                let hit = plan.score(&forest.model, &input, &mut actual);
+                assert_eq!(hit, !matches!(g, 4 | 7 | 9));
+                if hit {
+                    same(&actual, &expected, "direct verified sweep");
+                }
+            }
+            scorer.predict_group(&input, &mut actual);
+            same(
+                &actual,
+                &expected,
+                "predict_group verified sweep or fallback",
+            );
+        }
+    }
+}
