@@ -176,6 +176,16 @@ enum Weights {
 trait Limb: Copy + Into<i128> {
     fn wrap(value: i128) -> Self;
     fn add(self, rhs: Self) -> Self;
+    #[cfg(target_arch = "x86_64")]
+    fn vector(
+        _: &Cells,
+        _: &[Self],
+        _: &[usize; AXES],
+        _: &[[u16; BLOCK]; AXES],
+        _: &mut [Self; BLOCK],
+    ) -> bool {
+        false
+    }
 }
 macro_rules! limb {
     ($ty:ty) => {
@@ -191,7 +201,36 @@ macro_rules! limb {
         }
     };
 }
-limb!(i32);
+impl Limb for i32 {
+    #[inline]
+    fn wrap(value: i128) -> Self {
+        value as Self
+    }
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn vector(
+        plan: &Cells,
+        weights: &[Self],
+        ranks: &[usize; AXES],
+        codes: &[[u16; BLOCK]; AXES],
+        sum: &mut [Self; BLOCK],
+    ) -> bool {
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vl") {
+            // SAFETY: checked the two target features above. Both slices come
+            // from the same compiled plan and its rank function.
+            unsafe {
+                sum32(plan, weights, ranks, codes, sum);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
 limb!(i64);
 limb!(i128);
 
@@ -817,11 +856,17 @@ impl Cells {
         }))
     }
 
-    pub(crate) fn score<const F32: bool>(&self, rows: &[f64], nf: usize, out: &mut [f64]) {
+    pub(crate) fn score<const F32: bool>(
+        &self,
+        rows: &[f64],
+        nf: usize,
+        out: &mut [f64],
+        allow_vector: bool,
+    ) {
         match &self.weights {
-            Weights::Small(v) => self.evaluate::<F32, _>(rows, nf, out, v),
-            Weights::Medium(v) => self.evaluate::<F32, _>(rows, nf, out, v),
-            Weights::Full(v) => self.evaluate::<F32, _>(rows, nf, out, v),
+            Weights::Small(v) => self.evaluate::<F32, _>(rows, nf, out, v, allow_vector),
+            Weights::Medium(v) => self.evaluate::<F32, _>(rows, nf, out, v, allow_vector),
+            Weights::Full(v) => self.evaluate::<F32, _>(rows, nf, out, v, allow_vector),
         }
     }
 
@@ -831,6 +876,7 @@ impl Cells {
         nf: usize,
         out: &mut [f64],
         weights: &[T],
+        allow_vector: bool,
     ) {
         let mut ranks = [0; AXES];
         for (i, a) in self.axes[1..self.fixed].iter().enumerate() {
@@ -858,42 +904,51 @@ impl Cells {
             for (a, row) in self.axes[self.fixed..].iter().zip(&mut codes[self.fixed..]) {
                 a.rank_block::<F32>(values, nf, row, n);
             }
-            for strip in &self.mixed {
-                let code = &codes[strip.b];
-                if strip.width <= 32 && strip.width <= n * 2 && strip.rows.len() > 1 {
-                    let mut scratch = [T::wrap(0); 32];
+            #[cfg(target_arch = "x86_64")]
+            let done = allow_vector && n >= 8 && T::vector(self, weights, &ranks, &codes, &mut sum);
+            #[cfg(not(target_arch = "x86_64"))]
+            let done = {
+                let _ = allow_vector;
+                false
+            };
+            if !done {
+                for strip in &self.mixed {
+                    let code = &codes[strip.b];
+                    if strip.width <= 32 && strip.width <= n * 2 && strip.rows.len() > 1 {
+                        let mut scratch = [T::wrap(0); 32];
+                        for p in &strip.rows {
+                            let offset = self.offsets[p.base + ranks[p.a]] as usize;
+                            let row = &weights[offset..offset + strip.width];
+                            for (to, &value) in scratch.iter_mut().zip(row) {
+                                *to = to.add(value);
+                            }
+                        }
+                        for j in 0..n {
+                            sum[j] = sum[j].add(scratch[usize::from(code[j])]);
+                        }
+                        continue;
+                    }
                     for p in &strip.rows {
                         let offset = self.offsets[p.base + ranks[p.a]] as usize;
-                        let row = &weights[offset..offset + strip.width];
-                        for (to, &value) in scratch.iter_mut().zip(row) {
-                            *to = to.add(value);
+                        for j in 0..n {
+                            sum[j] = sum[j].add(weights[offset + usize::from(code[j])]);
                         }
                     }
-                    for j in 0..n {
-                        sum[j] = sum[j].add(scratch[usize::from(code[j])]);
-                    }
-                    continue;
                 }
-                for p in &strip.rows {
-                    let offset = self.offsets[p.base + ranks[p.a]] as usize;
+                for p in &self.varying {
+                    let (x, y) = (&codes[p.a], &codes[p.b]);
                     for j in 0..n {
-                        sum[j] = sum[j].add(weights[offset + usize::from(code[j])]);
+                        sum[j] = sum[j].add(
+                            weights[(self.offsets[p.base
+                                + if p.a < self.fixed {
+                                    ranks[p.a]
+                                } else {
+                                    usize::from(x[j])
+                                }]
+                                + self.offsets[p.stride + usize::from(y[j])])
+                                as usize],
+                        );
                     }
-                }
-            }
-            for p in &self.varying {
-                let (x, y) = (&codes[p.a], &codes[p.b]);
-                for j in 0..n {
-                    sum[j] = sum[j].add(
-                        weights[(self.offsets[p.base
-                            + if p.a < self.fixed {
-                                ranks[p.a]
-                            } else {
-                                usize::from(x[j])
-                            }]
-                            + self.offsets[p.stride + usize::from(y[j])])
-                            as usize],
-                    );
                 }
             }
             for p in &self.sparse {
@@ -913,6 +968,74 @@ impl Cells {
                 *v = exact::to_f64(s.into(), self.exponent);
             }
         }
+    }
+}
+
+// Full masks are intentionally unnecessary for a final partial block: all
+// rank slots are initialized, and unused slots hold zero or an earlier rank
+// from the same axis. Only active output rows are finalized.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+unsafe fn sum32(
+    plan: &Cells,
+    weights: &[i32],
+    ranks: &[usize; AXES],
+    codes: &[[u16; BLOCK]; AXES],
+    total: &mut [i32; BLOCK],
+) {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm512_add_epi32, _mm512_cvtepu16_epi32, _mm512_i32gather_epi32,
+        _mm512_loadu_si512, _mm512_maskz_loadu_epi32, _mm512_permutex2var_epi32, _mm512_set1_epi32,
+        _mm512_setzero_si512, _mm512_storeu_si512,
+    };
+    // SAFETY: each codes row is exactly 32 bytes, and total is 64 bytes.
+    // Compilation caps all offsets below 2^23. For each term the rank maps
+    // have one entry per possible global rank. Row maps include the weight
+    // base and compact row stride, column maps range from 0 to width-1.
+    // Their sum is always inside the term's allocated rectangle. Strip rows
+    // have one entry per global column; masked loads read only that row.
+    unsafe {
+        let get = |i: usize| _mm512_cvtepu16_epi32(_mm256_loadu_si256(codes[i].as_ptr().cast()));
+        let mut sum = _mm512_loadu_si512(total.as_ptr().cast());
+        for strip in &plan.mixed {
+            let col = get(strip.b);
+            if strip.width <= 32 {
+                let mask = u32::MAX >> (32 - strip.width);
+                let mut lo = _mm512_setzero_si512();
+                let mut hi = lo;
+                for pair in &strip.rows {
+                    let offset = plan.offsets[pair.base + ranks[pair.a]] as usize;
+                    let p = weights[offset..offset + strip.width].as_ptr();
+                    lo = _mm512_add_epi32(lo, _mm512_maskz_loadu_epi32(mask as u16, p));
+                    if strip.width > 16 {
+                        hi = _mm512_add_epi32(
+                            hi,
+                            _mm512_maskz_loadu_epi32((mask >> 16) as u16, p.add(16)),
+                        );
+                    }
+                }
+                sum = _mm512_add_epi32(sum, _mm512_permutex2var_epi32(lo, col, hi));
+            } else {
+                for pair in &strip.rows {
+                    let offset = plan.offsets[pair.base + ranks[pair.a]] as usize;
+                    let p = weights[offset..offset + strip.width].as_ptr();
+                    sum = _mm512_add_epi32(sum, _mm512_i32gather_epi32::<4>(col, p));
+                }
+            }
+        }
+        for pair in &plan.varying {
+            let map = |index: usize, axis: usize| {
+                _mm512_i32gather_epi32::<4>(get(axis), plan.offsets[index..].as_ptr().cast())
+            };
+            let row = if pair.a < plan.fixed {
+                _mm512_set1_epi32(plan.offsets[pair.base + ranks[pair.a]] as i32)
+            } else {
+                map(pair.base, pair.a)
+            };
+            let pos = _mm512_add_epi32(row, map(pair.stride, pair.b));
+            sum = _mm512_add_epi32(sum, _mm512_i32gather_epi32::<4>(pos, weights.as_ptr()));
+        }
+        _mm512_storeu_si512(total.as_mut_ptr().cast(), sum);
     }
 }
 

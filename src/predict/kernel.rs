@@ -175,7 +175,7 @@ impl Model {
                 && !ABLATE
                 && let Some(cells) = &self.cells
             {
-                cells.score::<F32>(rows, nf, results);
+                cells.score::<F32>(rows, nf, results, X::AVX512);
                 continue;
             }
             let constant = results.len() == 1 && options.g1_constant;
