@@ -171,6 +171,13 @@ impl Model {
             let (start, end) = groups.bounds(g, n_rows);
             let rows = &data[start * nf..end * nf];
             let results = &mut out[start..end];
+            if !STATS
+                && !ABLATE
+                && let Some(cells) = &self.cells
+            {
+                cells.score::<F32>(rows, nf, results);
+                continue;
+            }
             let constant = results.len() == 1 && options.g1_constant;
             let c = &mut s.common;
             let t = Clock::<STATS>::start();

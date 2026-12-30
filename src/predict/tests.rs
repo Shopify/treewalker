@@ -810,3 +810,116 @@ fn prefetching_walks() {
         }
     }
 }
+
+/// Exercise the algebraic route through the public entry points, including
+/// non-trivial averages, fixed and varying categories, missing branches,
+/// crossed cuts, repeated features on one path and partial final blocks.
+#[test]
+fn exact_shallow_cells() {
+    use model::{Node, Op, Task, Tree};
+    for precision in [Precision::F32, Precision::F64] {
+        for &(huge, tiny) in &[
+            (8., 0.125),
+            (1.0e9, 0.125),
+            (1.0e15, 0.000_000_953_674_316_406_25),
+        ] {
+            let leaf = |value| Node::Leaf { value, count: None };
+            let split = |feature, threshold, left, right| Node::Numeric {
+                feature,
+                threshold,
+                op: if precision == Precision::F32 {
+                    Op::Lt
+                } else {
+                    Op::Le
+                },
+                default_left: feature == 0,
+                left,
+                right,
+                count: None,
+            };
+            let trees = (0..36)
+                .map(|i| Tree {
+                    nodes: vec![
+                        split(i % 2, 0., 1, 4),
+                        split((i / 2) % 2, 0.5, 2, 3),
+                        leaf(huge),
+                        leaf(-huge),
+                        Node::Categorical {
+                            feature: 2 + i % 2,
+                            categories: if i % 3 == 0 {
+                                vec![0, 1, 5]
+                            } else {
+                                vec![0, 73, 99]
+                            },
+                            right_child: i % 4 == 3,
+                            default_left: i % 3 == 1,
+                            left: 5,
+                            right: 6,
+                            count: None,
+                        },
+                        leaf(tiny),
+                        leaf(-tiny),
+                    ],
+                })
+                .collect();
+            let m = model::Model {
+                precision,
+                n_features: 4,
+                trees,
+                average: true,
+                base_score: 0.25,
+                sigmoid: Some(1.25),
+                task: Task::Regressor,
+            };
+            let bytes = m.to_binary(&mut Rng::new(987));
+            let config = WalkerConfig::builder(4)
+                .max_group_width(129)
+                .varying([1, 3])
+                .build()
+                .unwrap();
+            let forest = Forest::from_reader(
+                std::io::Cursor::new(bytes),
+                ModelFormat::TreeliteBinaryV4,
+                config,
+                &LoadOptions::default(),
+            )
+            .unwrap();
+            assert!(forest.model.cells.is_some());
+            let mut predictor = forest.predictor();
+            let values = [
+                0.,
+                -0.,
+                0.5,
+                0.5_f64.next_up(),
+                0.5_f64.next_down(),
+                -1.,
+                1.,
+                1.75,
+                73.,
+                99.,
+                -0.8,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            let sizes = [1, 15, 16, 17, 33, 129];
+            let mut data = Vec::new();
+            for (g, &n) in sizes.iter().enumerate() {
+                for row in 0..n {
+                    data.extend([
+                        values[g],
+                        values[row % values.len()],
+                        values[(g * 7 + 1) % values.len()],
+                        values[(row * 5 + 3) % values.len()],
+                    ]);
+                }
+            }
+            let expected: Vec<_> = data.chunks_exact(4).map(|row| m.predict(row)).collect();
+            let mut out = vec![f64::NAN; expected.len()];
+            predictor.predict_groups(&data, &offsets(&sizes), &mut out);
+            same(&out, &expected, "shallow groups");
+            predictor.predict_group(&data[64..128], &mut out[16..32]);
+            same(&out[16..32], &expected[16..32], "single shallow group");
+        }
+    }
+}

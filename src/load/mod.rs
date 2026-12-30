@@ -86,6 +86,13 @@ impl Forest {
         let (prefix_groups, prefix) =
             crate::rules::prefix_groups(&paths, &tree_starts, choices.prefix);
         let plan = Plan::of(decoded.extent, tree_starts.len());
+        let cells = crate::cells::Cells::compile(
+            &decoded,
+            &categories,
+            threshold_type,
+            plan,
+            options.max_rank_table_bytes,
+        );
         let mut prefix_depths = vec![0u32; tree_starts.len()];
         for g in &prefix_groups {
             prefix_depths[g.first as usize..g.end as usize].fill(g.depth);
@@ -144,6 +151,7 @@ impl Forest {
 
         Ok(Self {
             model: Arc::new(Model {
+                cells,
                 output,
                 trees,
                 config,
