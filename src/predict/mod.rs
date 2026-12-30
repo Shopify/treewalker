@@ -65,7 +65,7 @@ mod proofs;
 mod resolve;
 mod scan;
 mod scratch;
-mod sigmoid;
+pub(crate) mod sigmoid;
 #[cfg(test)]
 mod tests;
 mod walk;
@@ -88,6 +88,8 @@ pub(crate) use precompute::sweep_bounds;
 
 /// A predictor's scratch, with the rules' choices for the model on this machine.
 pub(crate) struct Workspace {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) ramp: Option<Box<crate::cells::ramp::Plan>>,
     kernel: scratch::Scratch,
     /// What the uncounted kernel (`STATS = false`) takes and never writes, kept here
     /// so that a call does not zero a block of counters it never reads.
@@ -101,6 +103,8 @@ impl Workspace {
 
     fn with_tuning(model: &Model, tuning: Tuning) -> Self {
         Self {
+            #[cfg(target_arch = "x86_64")]
+            ramp: crate::cells::ramp::Plan::reserve(model),
             kernel: scratch::Scratch::new(model, tuning),
             idle: Stats::default(),
         }
@@ -110,6 +114,8 @@ impl Workspace {
     #[cfg(test)]
     fn production(model: &Model, tuning: Tuning) -> Self {
         Self {
+            #[cfg(target_arch = "x86_64")]
+            ramp: crate::cells::ramp::Plan::reserve(model),
             kernel: scratch::Scratch::production(model, tuning),
             idle: Stats::default(),
         }
@@ -132,7 +138,9 @@ impl Predictor {
         finalize: bool,
     ) {
         let model: &Model = &self.model;
-        let Workspace { kernel: s, idle } = &mut self.workspace;
+        let Workspace {
+            kernel: s, idle, ..
+        } = &mut self.workspace;
         debug_assert!(STATS == stats.is_some(), "a counted call gives its stats");
         let stats = stats.unwrap_or(idle);
         // Only a model with packed fields takes the kernel whose walks shift; the
@@ -180,7 +188,9 @@ impl Predictor {
         stats: Option<&mut Stats>,
     ) {
         let model: &Model = &self.model;
-        let Workspace { kernel: s, idle } = &mut self.workspace;
+        let Workspace {
+            kernel: s, idle, ..
+        } = &mut self.workspace;
         debug_assert!(STATS == stats.is_some(), "a counted call gives its stats");
         let stats = stats.unwrap_or(idle);
         macro_rules! at {

@@ -112,6 +112,7 @@ mod forest;
 #[cfg(feature = "layout-file")]
 mod layout_file;
 
+mod cells;
 mod load;
 mod model;
 mod predict;

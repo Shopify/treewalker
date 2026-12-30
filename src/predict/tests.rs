@@ -810,3 +810,489 @@ fn prefetching_walks() {
         }
     }
 }
+
+/// Exercise the algebraic route through the public entry points, including
+/// non-trivial averages, fixed and varying categories, missing branches,
+/// crossed cuts, repeated features on one path and partial final blocks.
+#[test]
+fn exact_shallow_cells() {
+    use model::{Node, Op, Task, Tree};
+    for precision in [Precision::F32, Precision::F64] {
+        for &(huge, tiny) in &[
+            (8., 0.125),
+            (1.0e9, 0.125),
+            (1.0e15, 0.000_000_953_674_316_406_25),
+        ] {
+            let leaf = |value| Node::Leaf { value, count: None };
+            let split = |feature, threshold, left, right| Node::Numeric {
+                feature,
+                threshold,
+                op: if precision == Precision::F32 {
+                    Op::Lt
+                } else {
+                    Op::Le
+                },
+                default_left: feature == 0,
+                left,
+                right,
+                count: None,
+            };
+            let trees = (0..36)
+                .map(|i| Tree {
+                    nodes: vec![
+                        split(i % 2, 0., 1, 4),
+                        split((i / 2) % 2, 0.5, 2, 3),
+                        leaf(huge),
+                        leaf(-huge),
+                        Node::Categorical {
+                            feature: 2 + i % 2,
+                            categories: if i % 3 == 0 {
+                                vec![0, 1, 5]
+                            } else {
+                                vec![0, 73, 99]
+                            },
+                            right_child: i % 4 == 3,
+                            default_left: i % 3 == 1,
+                            left: 5,
+                            right: 6,
+                            count: None,
+                        },
+                        leaf(tiny),
+                        leaf(-tiny),
+                    ],
+                })
+                .collect();
+            let m = model::Model {
+                precision,
+                n_features: 4,
+                trees,
+                average: true,
+                base_score: 0.25,
+                sigmoid: Some(1.25),
+                task: Task::Regressor,
+            };
+            let bytes = m.to_binary(&mut Rng::new(987));
+            let config = WalkerConfig::builder(4)
+                .max_group_width(129)
+                .varying([1, 3])
+                .build()
+                .unwrap();
+            let forest = Forest::from_reader(
+                std::io::Cursor::new(bytes),
+                ModelFormat::TreeliteBinaryV4,
+                config,
+                &LoadOptions::default(),
+            )
+            .unwrap();
+            assert!(forest.model.cells.is_some());
+            let mut predictor = forest.predictor();
+            let values = [
+                0.,
+                -0.,
+                0.5,
+                0.5_f64.next_up(),
+                0.5_f64.next_down(),
+                -1.,
+                1.,
+                1.75,
+                73.,
+                99.,
+                -0.8,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            let sizes = [1, 15, 16, 17, 33, 129];
+            let mut data = Vec::new();
+            for (g, &n) in sizes.iter().enumerate() {
+                for row in 0..n {
+                    data.extend([
+                        values[g],
+                        values[row % values.len()],
+                        values[(g * 7 + 1) % values.len()],
+                        values[(row * 5 + 3) % values.len()],
+                    ]);
+                }
+            }
+            let expected: Vec<_> = data.chunks_exact(4).map(|row| m.predict(row)).collect();
+            let mut out = vec![f64::NAN; expected.len()];
+            predictor.predict_groups(&data, &offsets(&sizes), &mut out);
+            same(&out, &expected, "shallow groups");
+            predictor.predict_group(&data[64..128], &mut out[16..32]);
+            same(&out[16..32], &expected[16..32], "single shallow group");
+        }
+    }
+}
+
+#[test]
+fn separated_exponents_cancel_before_rounding() {
+    use model::{Node, Op, Task, Tree};
+    let stump = |lo, hi| Tree {
+        nodes: vec![
+            Node::Numeric {
+                feature: 0,
+                op: Op::Le,
+                threshold: 0.,
+                default_left: true,
+                left: 1,
+                right: 2,
+                count: None,
+            },
+            Node::Leaf {
+                value: lo,
+                count: None,
+            },
+            Node::Leaf {
+                value: hi,
+                count: None,
+            },
+        ],
+    };
+    let huge = 2.0_f64.powi(500);
+    let tiny = f64::from_bits(1);
+    for tie in [false, true] {
+        let mut trees = vec![stump(huge, huge), stump(-huge, huge), stump(tiny, tiny)];
+        if tie {
+            trees.push(stump(1., 1.));
+            trees.push(stump(2.0_f64.powi(-53), 0.));
+        }
+        trees.resize(16, stump(0., 0.));
+        let model = model::Model {
+            precision: Precision::F64,
+            n_features: 1,
+            trees,
+            average: false,
+            base_score: 0.,
+            sigmoid: None,
+            task: Task::Regressor,
+        };
+        let config = WalkerConfig::builder(1)
+            .max_group_width(33)
+            .varying([0])
+            .build()
+            .unwrap();
+        let forest = Forest::from_reader(
+            std::io::Cursor::new(model.to_binary(&mut Rng::new(88))),
+            ModelFormat::TreeliteBinaryV4,
+            config,
+            &LoadOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(forest.model.cells.is_some(), !tie);
+        let data: Vec<_> = (0..33).map(|i| [0., 1., f64::NAN][i % 3]).collect();
+        let expected: Vec<_> = data.iter().map(|&x| model.predict(&[x])).collect();
+        let mut actual = [0.; 33];
+        forest.predictor().predict_group(&data, &mut actual);
+        same(
+            &actual,
+            &expected,
+            "separated exponents and half-ulp fallback",
+        );
+    }
+}
+
+#[test]
+fn compare_fixed_keys_to_cell_and_tree_oracles() {
+    use model::{Node, Op, Task, Tree};
+    for precision in [Precision::F32, Precision::F64] {
+        for scale in [1., 2.0_f64.powi(37), 2.0_f64.powi(65)] {
+            let f32 = precision == Precision::F32;
+            let mut trees = Vec::new();
+            let leaf = |value| Node::Leaf { value, count: None };
+            let branch = |feature, threshold, left, right| {
+                if feature == 1 {
+                    Node::Categorical {
+                        feature,
+                        categories: vec![0, 3, 19, 35],
+                        right_child: false,
+                        default_left: true,
+                        left,
+                        right,
+                        count: None,
+                    }
+                } else {
+                    Node::Numeric {
+                        feature,
+                        threshold,
+                        op: if f32 { Op::Lt } else { Op::Le },
+                        default_left: feature % 2 == 0,
+                        left,
+                        right,
+                        count: None,
+                    }
+                }
+            };
+            for i in 0..12 {
+                for j in i + 1..14 {
+                    trees.push(Tree {
+                        nodes: vec![
+                            branch(i, (j % 3) as f64 - 1., 1, 4),
+                            branch(j, i as f64 / 2., 2, 3),
+                            leaf(-(i as f64) - 0.5),
+                            leaf((j as f64 + 3.) * scale),
+                            leaf(0.25),
+                        ],
+                    });
+                }
+            }
+            let model = model::Model {
+                precision,
+                n_features: 14,
+                trees,
+                average: false,
+                base_score: 0.,
+                sigmoid: None,
+                task: Task::Regressor,
+            };
+            let cfg = WalkerConfig::builder(14)
+                .max_group_width(19)
+                .varying([12, 13])
+                .build()
+                .unwrap();
+            let forest = Forest::from_reader(
+                std::io::Cursor::new(model.to_binary(&mut Rng::new(977))),
+                ModelFormat::TreeliteBinaryV4,
+                cfg,
+                &LoadOptions::default(),
+            )
+            .unwrap();
+            let plan = forest.model.cells.as_ref().unwrap();
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx2")
+            {
+                assert!(plan.has_fixed_keys());
+            }
+            let cases = [
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                -0.,
+                0.,
+                0.5,
+                1.,
+                2.,
+                3.,
+                19.,
+                35.,
+                -1.,
+                -0.125,
+                3.125,
+                36.,
+                4_294_967_296.,
+                0.5_f64.next_up(),
+                0.5_f64.next_down(),
+                1.0_f64.next_down(),
+                f64::from_bits(1),
+                -f64::from_bits(1),
+            ];
+            #[cfg(target_arch = "x86_64")]
+            if scale > 1.
+                && is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx512dq")
+                && is_x86_feature_detected!("avx2")
+            {
+                for width in [8, 11, 16] {
+                    for moving in [false, true] {
+                        let mut learned = crate::cells::panel::Panel::reserve(plan).unwrap();
+                        let mut predictor = forest.predictor();
+                        for g in 0..13 {
+                            let mut rows = Vec::new();
+                            let mut expected = Vec::new();
+                            for j in 0..width {
+                                let mut row: [f64; 14] =
+                                    std::array::from_fn(|a| cases[(a * 5 + g) % cases.len()]);
+                                row[12] =
+                                    [0., -0., 1., 1.0_f64.next_down(), 2.5, 2.5_f64.next_up()]
+                                        [j % 6];
+                                row[13] = if moving {
+                                    if g == 6 {
+                                        f64::NAN
+                                    } else if g % 2 == 0 {
+                                        -1.
+                                    } else {
+                                        3.
+                                    }
+                                } else {
+                                    0.5
+                                };
+                                // In binary64 <= 0, both zero and -infinity are
+                                // in the first cell: changes within a cell must hit.
+                                if g == 8 && j == 0 && !f32 {
+                                    row[12] = f64::NEG_INFINITY;
+                                }
+                                if j + 1 == width {
+                                    match g {
+                                        7 | 11 => row[12] = f64::NAN,
+                                        9 => row[12] = f64::INFINITY,
+                                        _ => {}
+                                    }
+                                }
+                                expected.push(model.predict(&row));
+                                rows.extend(row);
+                            }
+                            let mut result = vec![f64::NAN; width];
+                            // SAFETY: the matching plan, precision and width were used
+                            // to build these complete, feature-consistent rows.
+                            let hit = unsafe {
+                                if f32 {
+                                    learned.score::<true>(plan, &rows, 14, &mut result)
+                                } else {
+                                    learned.score::<false>(plan, &rows, 14, &mut result)
+                                }
+                            };
+                            assert_eq!(hit, (4..11).contains(&g) && g != 7 && g != 9);
+                            if hit {
+                                same(&result, &expected, "inferred per-lane coefficients");
+                            } else {
+                                assert!(result.iter().all(|v| v.is_nan()));
+                            }
+                            predictor.predict_group(&rows, &mut result);
+                            same(&result, &expected, "automatic panel and dispatch fallback");
+                        }
+                    }
+                }
+            }
+            for g in 0..cases.len() {
+                let mut rows = Vec::new();
+                let mut expected = Vec::new();
+                for j in 0..19 {
+                    let row: [f64; 14] = std::array::from_fn(|a| {
+                        cases[(a * 5 + g + if a >= 12 { j } else { 0 }) % cases.len()]
+                    });
+                    expected.push(model.predict(&row));
+                    rows.extend(row);
+                }
+                for vector in [true, false] {
+                    let mut out = [0.; 19];
+                    if f32 {
+                        plan.score::<true>(&rows, 14, &mut out, vector);
+                    } else {
+                        plan.score::<false>(&rows, 14, &mut out, vector);
+                    }
+                    same(&out, &expected, "fixed rank keys and mixed strips");
+                }
+            }
+        }
+    }
+}
+
+/// An arbitrary sweep in column 15, with nonstandard stationary values,
+/// unobserved fixed ranks, exact ties, missing inputs and guard failures.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn compare_verified_sweep_to_unspecialized_calls() {
+    use model::{Node, Op, Task, Tree};
+    for precision in [Precision::F32, Precision::F64] {
+        let narrow = precision == Precision::F32;
+        let split = |feature, threshold, left, right| Node::Numeric {
+            feature,
+            threshold,
+            op: if narrow { Op::Lt } else { Op::Le },
+            default_left: feature % 2 == 0,
+            left,
+            right,
+            count: None,
+        };
+        let leaf = |value| Node::Leaf { value, count: None };
+        let fixed = [0, 7, 8, 9, 10, 11, 12, 13];
+        let mut trees = Vec::new();
+        for (i, &feature) in fixed.iter().enumerate() {
+            for &other in &fixed[i + 1..] {
+                trees.push(Tree {
+                    nodes: vec![
+                        split(feature, 2.5, 1, 4),
+                        split(other, 4., 2, 3),
+                        leaf(-0.125),
+                        leaf(0.25),
+                        leaf(-0.5),
+                    ],
+                });
+            }
+            for k in 1..=12 {
+                trees.push(Tree {
+                    nodes: vec![
+                        split(feature, 1., 1, 4),
+                        split(15, f64::from(k) / 2., 2, 3),
+                        leaf(0.125),
+                        leaf(-0.0625),
+                        leaf(if narrow { 0.25 } else { 2.0_f64.powi(-65) }),
+                    ],
+                });
+            }
+        }
+        trees.push(Tree {
+            nodes: vec![
+                split(15, 4., 1, 4),
+                split(19, -1., 2, 3),
+                leaf(0.75),
+                leaf(-0.5),
+                leaf(-0.375),
+            ],
+        });
+        let source = model::Model {
+            precision,
+            n_features: 20,
+            trees,
+            average: false,
+            base_score: -0.25,
+            sigmoid: Some(1.),
+            task: Task::Regressor,
+        };
+        let cfg = WalkerConfig::builder(20)
+            .max_group_width(23)
+            .varying([15, 19])
+            .build()
+            .unwrap();
+        let forest = Forest::from_reader(
+            std::io::Cursor::new(source.to_binary(&mut Rng::new(155))),
+            ModelFormat::TreeliteBinaryV4,
+            cfg,
+            &LoadOptions::default(),
+        )
+        .unwrap();
+        let mut scorer = forest.predictor();
+        let mut direct = crate::cells::ramp::Plan::reserve(&forest.model);
+        if is_x86_feature_detected!("avx512vbmi")
+            && is_x86_feature_detected!("avx512vnni")
+            && matches!(crate::predict::level().name(), "native" | "v4")
+        {
+            assert!(direct.is_some());
+        }
+        let mut input = [0.; 320];
+        for (g, driver) in [1.0, 0., 2.5, 3., 5., 7.5, 0.5, 4., 9., f64::INFINITY, 1.]
+            .into_iter()
+            .enumerate()
+        {
+            for (j, row) in input.chunks_exact_mut(20).enumerate() {
+                row[..14].fill(if g % 2 == 0 { driver } else { f64::NAN });
+                row[0] = driver;
+                row[15] = driver * (j as f64 / 15.);
+                row[19] = j as f64 - 7.5;
+            }
+            if g == 4 {
+                input[319] = f64::NAN;
+            } else if g == 7 {
+                input[315] = f64::INFINITY;
+            }
+            let mut expected = [0.; 16];
+            let mut actual = [0.; 16];
+            scorer.predict_groups(&input, &[0, 16], &mut expected);
+            if let Some(plan) = &mut direct {
+                let hit = plan.score(&forest.model, &input, &mut actual);
+                assert_eq!(hit, !matches!(g, 4 | 7 | 9));
+                if hit {
+                    same(&actual, &expected, "direct verified sweep");
+                }
+            }
+            scorer.predict_group(&input, &mut actual);
+            same(
+                &actual,
+                &expected,
+                "predict_group verified sweep or fallback",
+            );
+        }
+    }
+}

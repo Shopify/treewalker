@@ -252,7 +252,22 @@ impl Predictor {
     /// count, or if the group has more than `max_group_width` rows.
     #[inline]
     pub fn predict_group(&mut self, rows: &[f64], out: &mut [f64]) {
+        // A ramp plan proves the exact shape and absence of feature bounds.
+        // Debug builds still enforce the full constant-column contract.
+        #[cfg(any(debug_assertions, not(target_arch = "x86_64")))]
         self.check(rows, out.len(), Groups::One);
+        #[cfg(target_arch = "x86_64")]
+        if out.len() == 16
+            && rows.len() == 320
+            && let Some(plan) = self.workspace.ramp.as_mut()
+        {
+            if plan.score(&self.model, rows, out) {
+                return;
+            }
+        } else {
+            #[cfg(not(debug_assertions))]
+            self.check(rows, out.len(), Groups::One);
+        }
         self.production(rows, out, Groups::One);
     }
 

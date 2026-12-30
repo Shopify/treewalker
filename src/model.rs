@@ -447,6 +447,7 @@ pub(crate) struct Model {
     pub(crate) bounds: Vec<u64>,
     /// Declared numeric bounds pruned at load and enforced on every input row.
     pub(crate) feature_bounds: Vec<crate::config::FeatureBound>,
+    pub(crate) cells: Option<Box<crate::cells::Cells>>,
     /// The parsed nodes, for introspection and the full walk.
     #[cfg(any(test, feature = "research"))]
     pub(crate) nodes: Vec<Node>,

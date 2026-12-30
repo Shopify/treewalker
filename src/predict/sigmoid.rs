@@ -235,6 +235,50 @@ pub(super) fn sigmoid_inplace(slice: &mut [f64], pre: impl Fn(f64) -> f64) {
     }
 }
 
+/// Two gathers and the same FMA dependency graph as `lanes`, with a
+/// caller-proved absolute bound of 700 on the eight finite margins.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[inline]
+pub(crate) unsafe fn bounded(m: std::arch::x86_64::__m512d) -> std::arch::x86_64::__m512d {
+    use std::arch::x86_64::{
+        _mm512_add_epi64, _mm512_add_pd, _mm512_and_si512, _mm512_castpd_si512,
+        _mm512_castsi512_pd, _mm512_div_pd, _mm512_fmadd_pd, _mm512_fmsub_pd, _mm512_fnmadd_pd,
+        _mm512_i64gather_epi64, _mm512_mul_pd, _mm512_set1_epi64, _mm512_set1_pd,
+        _mm512_slli_epi64, _mm512_sub_pd,
+    };
+    macro_rules! d {
+        ($v:expr) => {
+            _mm512_set1_pd($v)
+        };
+    }
+    let z = _mm512_fnmadd_pd(m, d!(INV_LN2_N), d!(SHIFT));
+    let ki = _mm512_castpd_si512(z);
+    let idx = _mm512_and_si512(ki, _mm512_set1_epi64(127));
+    let idx = _mm512_add_epi64(idx, idx);
+    let table = TABLE.as_ptr().cast::<i64>();
+    // SAFETY: 128 pairs, indices are even and at most 254.
+    let tail = _mm512_castsi512_pd(unsafe { _mm512_i64gather_epi64::<8>(idx, table) });
+    // SAFETY: the second value of each pair is at most index 255.
+    let bits = unsafe { _mm512_i64gather_epi64::<8>(idx, table.add(1)) };
+    let scale = _mm512_castsi512_pd(_mm512_add_epi64(bits, _mm512_slli_epi64::<45>(ki)));
+    let kd = _mm512_sub_pd(z, d!(SHIFT));
+    let r = _mm512_fmadd_pd(
+        kd,
+        d!(NEG_LN2_LO_N),
+        _mm512_fmsub_pd(kd, d!(NEG_LN2_HI_N), m),
+    );
+    let r2 = _mm512_mul_pd(r, r);
+    let a = _mm512_fmadd_pd(r, d!(C3), d!(C2));
+    let tmp = _mm512_fmadd_pd(
+        _mm512_mul_pd(r2, r2),
+        _mm512_fmadd_pd(r, d!(C5), d!(C4)),
+        _mm512_fmadd_pd(r2, a, _mm512_add_pd(tail, r)),
+    );
+    let half = _mm512_fmadd_pd(scale, tmp, scale);
+    _mm512_div_pd(d!(1.), _mm512_fmadd_pd(half, d!(2.), d!(1.)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{sigmoid, sigmoid_inplace};

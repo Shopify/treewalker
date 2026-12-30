@@ -383,6 +383,7 @@ impl Codec for Model {
             trees: Codec::get(r)?,
             config: Codec::get(r)?,
             categories: Vec::new(),
+            cells: None,
             varying_predicates: Codec::get(r)?,
             masks: MaskPlan::default(),
             threshold_type: Codec::get(r)?,
