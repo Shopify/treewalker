@@ -24,7 +24,47 @@ struct Axis {
     categorical: bool,
     cuts: Vec<f64>,
     direct: Vec<u16>,
+    buckets: Option<Buckets>,
 }
+// A positive affine predictor localizes binary search. The same monotone
+// mapping and saturating conversion are used for cuts and inputs, so even
+// a badly skewed axis or a value exactly on a bucket edge remains exact.
+struct Buckets {
+    gain: f64,
+    shift: f64,
+    start: Vec<u16>,
+}
+impl Buckets {
+    fn build(cuts: &[f64]) -> Option<Self> {
+        if cuts.len() < 128 {
+            return None;
+        }
+        let n = cuts.len() / 2;
+        let gain = n as f64 / (cuts[cuts.len() - 1] - cuts[0]);
+        let shift = -cuts[0] * gain;
+        if !(gain.is_finite() && gain > 0. && shift.is_finite()) {
+            return None;
+        }
+        let mut result = Self {
+            gain,
+            shift,
+            start: vec![0; n + 2],
+        };
+        for &cut in cuts {
+            let bucket = result.index(cut);
+            result.start[bucket + 1] += 1;
+        }
+        for i in 1..result.start.len() {
+            result.start[i] += result.start[i - 1];
+        }
+        Some(result)
+    }
+    #[inline]
+    fn index(&self, x: f64) -> usize {
+        (x.mul_add(self.gain, self.shift) as usize).min(self.start.len() - 2)
+    }
+}
+
 impl Axis {
     const fn len(&self) -> usize {
         self.cuts.len() + 2
@@ -48,13 +88,55 @@ impl Axis {
             let x = f64::from(c);
             return self.cuts.binary_search_by(|v| v.total_cmp(&x)).unwrap_or(n);
         }
-        if F32 {
-            let x = f64::from(value as f32);
-            self.cuts.partition_point(|&v| v <= x)
+        let x = if F32 { f64::from(value as f32) } else { value };
+        let (start, end) = self.buckets.as_ref().map_or((0, n), |bins| {
+            let index = bins.index(x);
+            (
+                usize::from(bins.start[index]),
+                usize::from(bins.start[index + 1]),
+            )
+        });
+        start + self.cuts[start..end].partition_point(|&v| if F32 { v <= x } else { v < x })
+    }
+
+    #[inline]
+    fn rank_block<const F32: bool>(
+        &self,
+        values: &[f64],
+        nf: usize,
+        row: &mut [u16; BLOCK],
+        count: usize,
+    ) {
+        if count == BLOCK && !self.categorical && self.cuts.len() <= 40 {
+            let mut sample = [0.; BLOCK];
+            for i in 0..BLOCK {
+                let v = values[i * nf + self.feature];
+                sample[i] = if F32 { f64::from(v as f32) } else { v };
+            }
+            let mut bins = [0u16; BLOCK];
+            for &cut in &self.cuts {
+                for i in 0..BLOCK {
+                    bins[i] += u16::from(if F32 {
+                        sample[i] >= cut
+                    } else {
+                        sample[i] > cut
+                    });
+                }
+            }
+            for i in 0..BLOCK {
+                row[i] = if sample[i].is_nan() {
+                    self.cuts.len() as u16 + 1
+                } else {
+                    bins[i]
+                };
+            }
         } else {
-            self.cuts.partition_point(|&v| v < value)
+            for j in 0..count {
+                row[j] = self.rank::<F32>(values[j * nf + self.feature]) as u16;
+            }
         }
     }
+
     fn representative(&self, r: usize, f32: bool) -> f64 {
         if r == self.cuts.len() + 1 {
             f64::NAN
@@ -123,11 +205,159 @@ pub(crate) struct Cells {
     shared: Vec<Pair>,
     mixed: Vec<Strip>,
     varying: Vec<Pair>,
+    sparse: Vec<Sparse>,
+}
+
+// Sum the signed corners dominated by (x,y). Sweep x and keep a root for
+// each x rank. Inserting one y copies just its root-to-leaf path. Each node
+// stores the complete left-subtree weight, so a one-bit of y+1 consumes the
+// entire left branch before entering the right one. No dense H*W grid.
+struct Sparse {
+    a: usize,
+    b: usize,
+    levels: u32,
+    roots: Vec<u32>,
+    links: Vec<[u32; 2]>,
+    left: Vec<i128>,
+}
+impl Sparse {
+    const fn bytes(&self) -> usize {
+        self.roots.capacity() * 4 + self.links.capacity() * 8 + self.left.capacity() * 16
+    }
+    fn compile(
+        a: usize,
+        b: usize,
+        leaves: &[Leaf],
+        tests: &[Test],
+        work: &mut usize,
+        bytes: usize,
+    ) -> Option<Self> {
+        // Each numeric predicate is monotone up to the final missing cell;
+        // its support toggles at most three times, including the origin.
+        fn changes(test: &Test, side: bool) -> [(usize, i8); 3] {
+            let sign = if side { 1 } else { -1 };
+            [
+                (0, i8::from(side)),
+                (test.end, -sign),
+                (test.len - 1, if test.missing { sign } else { 0 }),
+            ]
+        }
+        let mut events = Vec::<(u32, i128)>::new();
+        let max = leaves.len().checked_mul(9)?;
+        *work = work.checked_sub(max)?;
+        if max.checked_mul(size_of::<(u32, i128)>())? > bytes {
+            return None;
+        }
+        events.try_reserve_exact(max).ok()?;
+        for v in leaves {
+            let xs = changes(&tests[v.first], v.left);
+            let ys = changes(&tests[v.second], v.right);
+            for (x, dx) in xs {
+                if dx == 0 {
+                    continue;
+                }
+                for (y, dy) in ys {
+                    if dy != 0 {
+                        let key = ((x as u32) << 16) | (y as u32);
+                        let delta = if dx == dy {
+                            v.value
+                        } else {
+                            v.value.wrapping_neg()
+                        };
+                        events.push((key, delta));
+                    }
+                }
+            }
+        }
+        events.sort_unstable_by_key(|&(k, _)| k);
+        events.dedup_by(|later, earlier| {
+            if earlier.0 != later.0 {
+                return false;
+            }
+            earlier.1 = earlier.1.wrapping_add(later.1);
+            true
+        });
+        events.retain(|&(_, v)| v != 0);
+        let h = tests[leaves.first()?.first].len;
+        let width = tests[leaves.first()?.second].len;
+        let levels = width.ilog2() + 1;
+        let count = events.len().checked_mul(levels as usize)?.checked_add(1)?;
+        *work = work.checked_sub(count)?;
+        if count.checked_mul(24)?.checked_add(h * 4)? > bytes {
+            return None;
+        }
+        let mut links = Vec::<[u32; 2]>::with_capacity(count);
+        let mut left = Vec::<i128>::with_capacity(count);
+        let mut roots = vec![0; h];
+        links.push([0; 2]);
+        left.push(0);
+        let mut root = 0;
+        let mut it = events.into_iter().peekable();
+        for (x, slot) in roots.iter_mut().enumerate() {
+            while let Some((key, v)) = it.next_if(|&(k, _)| (k >> 16) as usize == x) {
+                let mut p = root;
+                root = links.len() as u32;
+                for bit in (0..levels).rev() {
+                    let side = ((key >> bit) & 1) as usize;
+                    let mut edge = links[p as usize];
+                    left.push(if side == 0 {
+                        left[p as usize].wrapping_add(v)
+                    } else {
+                        left[p as usize]
+                    });
+                    p = edge[side];
+                    edge[side] = if bit == 0 { 0 } else { links.len() as u32 + 1 };
+                    links.push(edge);
+                }
+            }
+            *slot = root;
+        }
+        Some(Self {
+            a,
+            b,
+            levels,
+            roots,
+            links,
+            left,
+        })
+    }
+    #[inline]
+    fn at(&self, x: usize, y: usize) -> i128 {
+        let mut p = self.roots[x] as usize;
+        let mut sum = 0i128;
+        for bit in (0..self.levels).rev() {
+            let side = ((y + 1) >> bit) & 1;
+            if side == 1 {
+                sum = sum.wrapping_add(self.left[p]);
+            }
+            p = self.links[p][side] as usize;
+        }
+        sum
+    }
 }
 
 struct Test {
     axis: usize,
+    len: usize,
+    // Numeric tests go left below `end`, plus their missing default.
+    // Categorical tests have one materialized bit for each global rank.
+    end: usize,
+    missing: bool,
     left: Vec<bool>,
+}
+impl Test {
+    #[inline]
+    fn goes_left(&self, rank: usize) -> bool {
+        if self.left.is_empty() {
+            if rank + 1 == self.len {
+                self.missing
+            } else {
+                rank < self.end
+            }
+        } else {
+            self.left[rank]
+        }
+    }
 }
 struct Leaf {
     first: usize,
@@ -218,12 +448,31 @@ impl Classes {
         keys.dedup();
         *work = work.checked_sub(count.checked_mul(keys.len())?)?;
         let mut ids = vec![0u32; count];
+        if tests[*keys.first()?].left.is_empty() {
+            // Only a cut or the final missing cell can start a new numeric class.
+            for key in keys {
+                ids[tests[key].end] = 1;
+            }
+            ids[count - 1] = 1;
+            let mut representatives = vec![0];
+            for (index, id) in ids.iter_mut().enumerate().skip(1) {
+                if *id != 0 {
+                    representatives.push(index);
+                }
+                *id = representatives.len() as u32 - 1;
+            }
+            return Some(Self {
+                ids,
+                representatives,
+            });
+        }
         let mut bins = vec![u32::MAX; 2 * count];
         let mut classes = 1;
         for key in keys {
             bins[..classes * 2].fill(u32::MAX);
             classes = 0;
-            for (id, &left) in ids.iter_mut().zip(&tests[key].left) {
+            for (rank, id) in ids.iter_mut().enumerate() {
+                let left = tests[key].goes_left(rank);
                 let slot = &mut bins[2 * (*id as usize) + usize::from(left)];
                 if *slot == u32::MAX {
                     *slot = classes as u32;
@@ -262,7 +511,7 @@ fn materialize(
         *work = work.checked_sub(horizontal.len())?;
         let mut prev_x = false;
         for (row, &rx) in horizontal.iter().enumerate() {
-            let active_x = unary || first.left[rx] == leaf.left;
+            let active_x = unary || first.goes_left(rx) == leaf.left;
             if active_x == prev_x {
                 continue;
             }
@@ -270,8 +519,8 @@ fn materialize(
             *work = work.checked_sub(width)?;
             let mut prev_y = false;
             for (column, &ry) in vertical.iter().enumerate() {
-                let active_y =
-                    second.left[ry] == leaf.right && (!unary || first.left[ry] == leaf.left);
+                let active_y = second.goes_left(ry) == leaf.right
+                    && (!unary || first.goes_left(ry) == leaf.left);
                 if active_y == prev_y {
                     continue;
                 }
@@ -312,18 +561,16 @@ impl Cells {
         }
         let f32 = matches!(kind, ThresholdType::F32);
         let mut work = WORK;
-        let mut keys = BTreeMap::<(bool, u32), Axis>::new();
+        let mut keys = BTreeMap::<(bool, u32, bool), Axis>::new();
         for p in &d.splits.all {
-            let key = (p.is_varying(), p.feature);
+            let key = (p.is_varying(), p.feature, p.is_categorical());
             let axis = keys.entry(key).or_insert_with(|| Axis {
                 feature: p.feature as usize,
                 categorical: p.is_categorical(),
                 cuts: Vec::new(),
                 direct: Vec::new(),
+                buckets: None,
             });
-            if axis.categorical != p.is_categorical() {
-                return None;
-            }
             let cuts = &mut axis.cuts;
             let before = cuts.len();
             match Predicate::new(p.feature, p.flags, p.value) {
@@ -363,6 +610,7 @@ impl Cells {
             categorical: false,
             cuts: Vec::new(),
             direct: Vec::new(),
+            buckets: None,
         }];
         let mut ids = BTreeMap::new();
         let mut fixed = 1;
@@ -382,16 +630,35 @@ impl Cells {
                     }
                 }
             }
+            if !axis.categorical {
+                axis.buckets = Buckets::build(&axis.cuts);
+            }
             ids.insert(key, axes.len());
             fixed += usize::from(!key.0);
             axes.push(axis);
         }
         let mut tests = Vec::with_capacity(d.splits.all.len());
         for p in &d.splits.all {
-            let axis = ids[&(p.is_varying(), p.feature)];
+            let axis = ids[&(p.is_varying(), p.feature, p.is_categorical())];
             let a = &axes[axis];
             work = work.checked_sub(a.len())?;
             let pred = Predicate::new(p.feature, p.flags, p.value);
+            if let Predicate::Num { default_left, .. } = pred {
+                let cut = if f32 {
+                    f64::from(p.value as f32)
+                } else {
+                    p.value
+                };
+                let end = a.cuts.partition_point(|&v| v <= cut);
+                tests.push(Test {
+                    axis,
+                    len: a.len(),
+                    end,
+                    missing: default_left,
+                    left: Vec::new(),
+                });
+                continue;
+            }
             let left = (0..a.len())
                 .map(|r| {
                     let x = a.representative(r, f32);
@@ -402,9 +669,15 @@ impl Cells {
                     }
                 })
                 .collect();
-            tests.push(Test { axis, left });
+            tests.push(Test {
+                axis,
+                len: a.len(),
+                end: 0,
+                missing: false,
+                left,
+            });
         }
-        let limit = (budget.min(16 << 20) / 16) as usize;
+        let mut limit = (budget.min(16 << 20) / 16) as usize;
         let mut build = Build {
             terms: BTreeMap::new(),
             tests,
@@ -437,7 +710,25 @@ impl Cells {
         let mut shared = Vec::new();
         let mut varying = Vec::new();
         let mut mixed = BTreeMap::<usize, Strip>::new();
+        let mut sparse = Vec::new();
         for ((a, b), leaves) in terms {
+            let area = axes[a].len().checked_mul(axes[b].len())?;
+            if a != 0
+                && !axes[a].categorical
+                && !axes[b].categorical
+                && leaves.len() >= 256
+                && area > 65_536
+                && area > leaves.len().checked_mul(48)?
+            {
+                let left = limit
+                    .checked_sub(weights.len())?
+                    .checked_mul(16)?
+                    .checked_sub(offsets.len() * 4)?;
+                let table = Sparse::compile(a, b, &leaves, &tests, &mut work, left)?;
+                limit = limit.checked_sub(table.bytes().div_ceil(16))?;
+                sparse.push(table);
+                continue;
+            }
             let horizontal = if a == 0 {
                 Classes::direct(1)
             } else {
@@ -522,6 +813,7 @@ impl Cells {
             shared,
             mixed: mixed.into_values().collect(),
             varying,
+            sparse,
         }))
     }
 
@@ -551,6 +843,11 @@ impl Cells {
                     as usize],
             );
         }
+        for p in &self.sparse {
+            if p.b < self.fixed {
+                common = common.add(T::wrap(p.at(ranks[p.a], ranks[p.b])));
+            }
+        }
         let mut codes = [[0u16; BLOCK]; AXES];
         for (values, result) in rows
             .chunks(nf.saturating_mul(BLOCK))
@@ -559,9 +856,7 @@ impl Cells {
             let n = result.len();
             let mut sum = [common; BLOCK];
             for (a, row) in self.axes[self.fixed..].iter().zip(&mut codes[self.fixed..]) {
-                for j in 0..n {
-                    row[j] = a.rank::<F32>(values[j * nf + a.feature]) as u16;
-                }
+                a.rank_block::<F32>(values, nf, row, n);
             }
             for strip in &self.mixed {
                 let code = &codes[strip.b];
@@ -601,8 +896,70 @@ impl Cells {
                     );
                 }
             }
+            for p in &self.sparse {
+                if p.b >= self.fixed {
+                    for j in 0..n {
+                        let x = if p.a < self.fixed {
+                            ranks[p.a]
+                        } else {
+                            usize::from(codes[p.a][j])
+                        };
+                        let y = usize::from(codes[p.b][j]);
+                        sum[j] = sum[j].add(T::wrap(p.at(x, y)));
+                    }
+                }
+            }
             for (v, s) in result.iter_mut().zip(sum) {
                 *v = exact::to_f64(s.into(), self.exponent);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_prefix_matches_dense_at_every_cell() {
+        // Both sides of the power-of-two boundary, opposite missing defaults,
+        // and deltas that overflow a signed intermediate.
+        for width in [7, 8, 9, 16, 17] {
+            let tests: Vec<_> = (1..width - 1)
+                .map(|end| Test {
+                    axis: if end % 2 == 0 { 1 } else { 2 },
+                    len: width,
+                    end,
+                    missing: end % 3 == 1,
+                    left: Vec::new(),
+                })
+                .collect();
+            let leaves: Vec<_> = (0..17)
+                .map(|i| Leaf {
+                    first: 1 + 2 * (i % 2),
+                    second: 2 * ((i / 2) % 3),
+                    left: i % 2 == 0,
+                    right: i % 4 < 2,
+                    value: if i % 3 == 1 {
+                        i128::MAX
+                    } else {
+                        (i + 1) as i128
+                    },
+                })
+                .collect();
+            let mut work = WORK;
+            let table = Sparse::compile(1, 2, &leaves, &tests, &mut work, 1 << 20).unwrap();
+            for x in 0..width {
+                for y in 0..width {
+                    let expected = leaves
+                        .iter()
+                        .filter(|l| {
+                            tests[l.first].goes_left(x) == l.left
+                                && tests[l.second].goes_left(y) == l.right
+                        })
+                        .fold(0_i128, |s, l| s.wrapping_add(l.value));
+                    assert_eq!(table.at(x, y), expected);
+                }
             }
         }
     }
